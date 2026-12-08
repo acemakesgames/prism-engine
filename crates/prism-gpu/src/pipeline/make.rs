@@ -1190,11 +1190,16 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
+        // (the list read twice, one creation at a time: all of them at once
+        // would stay in memory while the pipelines are made)
+        let mut target_sets: HashSet<String> = HashSet::new();
+        super::created::visit_list(|listed| {
+            if with_variant.contains(&listed.key())
+                && let Some(graphics) = listed.graphics()
+            {
+                target_sets.insert(graphics.target_set());
+            }
+        });
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         super::created::visit_list(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1378,6 +1383,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    tracing::info!("pipelines created from their blobs, by time: {}", super::blobs::loads_line());
                     if drawn {
                         {
                             // Under the queue's lock, then every worker
@@ -2010,7 +2016,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Vec::new(),
-            translated: OnceLock::new(),
+            translated: Default::default(),
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))

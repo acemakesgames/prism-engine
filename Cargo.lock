@@ -206,150 +206,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "prism"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "prism-core",
- "prism-game",
- "prism-hle",
- "prism-loader",
- "prism-pe",
- "prism-shader",
- "prism-tracy",
- "memchr",
- "tracing",
- "walkdir",
- "windows-sys",
-]
-
-[[package]]
-name = "prism-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "thiserror",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "prism-formats"
-version = "0.1.0"
-
-[[package]]
-name = "prism-game"
-version = "0.1.0"
-dependencies = [
- "prism-core",
- "prism-formats",
- "prism-loader",
- "memchr",
- "thiserror",
- "tracing",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "prism-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "cc",
- "prism-core",
- "prism-formats",
- "prism-pipeline",
- "prism-shader",
- "prism-tracy",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "tracing",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "prism-hle"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "prism-core",
- "prism-formats",
- "prism-game",
- "prism-gpu",
- "prism-loader",
- "prism-pe",
- "prism-tracy",
- "opus-pure",
- "tracing",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "prism-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "iced-x86",
- "prism-core",
- "prism-pe",
- "prism-tracy",
- "thiserror",
- "tracing",
- "windows-sys",
-]
-
-[[package]]
-name = "prism-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "prism-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "prism-core",
- "prism-tracy",
- "tracing",
-]
-
-[[package]]
-name = "prism-shader"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "prism-tracy",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "thiserror",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "prism-tracy"
-version = "0.1.0"
-dependencies = [
- "tracy-client",
- "tracy-client-sys",
- "windows-sys",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -436,6 +292,150 @@ name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+
+[[package]]
+name = "prism"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "prism-core",
+ "prism-game",
+ "prism-hle",
+ "prism-loader",
+ "prism-pe",
+ "prism-shader",
+ "prism-tracy",
+ "tracing",
+ "walkdir",
+ "windows-sys",
+]
+
+[[package]]
+name = "prism-core"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "thiserror",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "prism-formats"
+version = "1.2.0"
+
+[[package]]
+name = "prism-game"
+version = "1.2.0"
+dependencies = [
+ "memchr",
+ "prism-core",
+ "prism-formats",
+ "prism-loader",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "prism-gpu"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cc",
+ "prism-core",
+ "prism-formats",
+ "prism-pipeline",
+ "prism-shader",
+ "prism-tracy",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "prism-hle"
+version = "1.2.0"
+dependencies = [
+ "blake3",
+ "opus-pure",
+ "prism-core",
+ "prism-formats",
+ "prism-game",
+ "prism-gpu",
+ "prism-loader",
+ "prism-pe",
+ "prism-tracy",
+ "tracing",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "prism-loader"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "prism-core",
+ "prism-pe",
+ "prism-tracy",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "prism-pe"
+version = "1.2.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "prism-pipeline"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "prism-core",
+ "prism-tracy",
+ "tracing",
+]
+
+[[package]]
+name = "prism-shader"
+version = "1.2.0"
+dependencies = [
+ "blake3",
+ "prism-tracy",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "prism-tracy"
+version = "1.2.0"
+dependencies = [
+ "tracy-client",
+ "tracy-client-sys",
+ "windows-sys",
+]
 
 [[package]]
 name = "proc-macro2"

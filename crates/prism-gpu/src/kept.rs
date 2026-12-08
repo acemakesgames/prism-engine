@@ -9,7 +9,7 @@
 /// on both and comparing what it wrote. A change to what it makes
 /// of a program has to put its own digests here, which translates
 /// everything again.
-pub(crate) const SOURCES: [&str; 2] = ["@SOURCES@", "@ENCODING@"];
+pub(crate) const SOURCES: [&str; 2] = ["a9752342b310148a5c15cac6d0d5ec1acdb339d9298a251fc26f125becec4ee9", "43f6011a044ec201a780bad97b6732243644b187b196628e7431fa37b42e34ca"];
 
 /// The package version that build had.
 pub(crate) const VERSION: &str = "0.1.0";

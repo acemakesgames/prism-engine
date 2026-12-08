@@ -229,6 +229,48 @@ fn verdict(entry: Option<&Profile>, last: Option<&Results>, last_stamp: &str, co
     ))
 }
 
+/// Every program the lists of `crate::forms` name, in the form it runs in on
+/// an NVIDIA card: translated, and taken by the host's shader validator.
+#[test]
+#[ignore = "needs PRISM_CHECK_CORPUS: a cache folder's pipelines\\created-shaders.bin"]
+fn own_forms_are_valid() {
+    use prism_shader::emit;
+    let Some(from) = std::env::var_os("PRISM_CHECK_CORPUS") else { return };
+    let corpus = corpus(Path::new(&from));
+    emit::set_host_amd(false);
+    emit::set_host_max_wave(32);
+    let (heap, title) = crate::descriptor::host::portable_view_limits();
+    emit::set_view_heap_limit(heap);
+    emit::set_view_title_limit(title);
+    let list = |text: &'static str| text.split_whitespace().collect::<std::collections::BTreeSet<_>>();
+    let (split, direct) = (list(include_str!("forms/split.txt")), list(include_str!("forms/direct.txt")));
+    let path = emit::validator::Validator::default_path().expect("dxil.dll");
+    let mut v = emit::validator::Validator::load(Some(&path)).expect("the validator");
+    let [mut good, mut absent] = [0; 2];
+    let mut bad = Vec::new();
+    for &program in split.union(&direct) {
+        let Some(container) = corpus.get(program) else {
+            absent += 1;
+            continue;
+        };
+        let made = if direct.contains(program) {
+            emit::translate_direct(container, split.contains(program))
+        } else {
+            emit::translate_split(container)
+        };
+        let checked = made.map_err(|e| format!("not translated: {e}")).and_then(|mut shader| {
+            v.validate(&mut shader.dxil)?;
+            if shader.mesh_copy.is_empty() { Ok(()) } else { v.validate(&mut shader.mesh_copy) }
+        });
+        match checked {
+            Ok(()) => good += 1,
+            Err(why) => bad.push(format!("{program}: {}", why.lines().next().unwrap_or_default())),
+        }
+    }
+    eprintln!("{good} valid, {} not, {absent} not in the corpus", bad.len());
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// One profile's run, in a process of its own (started by
 /// [`translation_manifest`] with `PRISM_CHECK_PROFILE`, `PRISM_CHECK_CORPUS_FILE`
 /// and `PRISM_CHECK_OUT`); without them it does nothing.
