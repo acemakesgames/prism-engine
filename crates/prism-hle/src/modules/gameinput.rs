@@ -262,6 +262,19 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The tuner's key, F8 (`crate::settings::tuner`): starts it, or stops it.
+/// The title is not given the key.
+fn tuner_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F8: u8 = 0x77;
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F8);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        crate::settings::tuner::key();
+    }
+    keys.retain(|k| k.virtual_key != F8);
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`prism_gpu::capture::key`); F8, while the pass recorder is on
 /// (`prism_gpu::passrec`), starts or stops its continuous recording. The
@@ -679,7 +692,7 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (pads, keys) = held_at_menu(menu_input(pads, tuner_key(perf_key(keys))));
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);

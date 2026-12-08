@@ -20,6 +20,7 @@
 
 mod file;
 mod menu;
+pub mod tuner;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};

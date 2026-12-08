@@ -99,6 +99,7 @@ pub mod queue;
 mod queues;
 pub mod recording;
 pub mod reflex;
+pub mod tuning;
 pub mod regions;
 pub mod resource;
 pub mod root;

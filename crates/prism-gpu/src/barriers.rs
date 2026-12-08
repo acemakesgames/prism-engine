@@ -438,7 +438,7 @@ impl Global {
     /// SHADER_RESOURCE and the rule for COMMON, not from the
     /// specification). Any access before (COMMON) goes with any after
     /// alone, and NO_ACCESS is no global barrier's.
-    fn global_takes(&self) -> bool {
+    pub(crate) fn global_takes(&self) -> bool {
         let [before, after] = self.access;
         if before == ACCESS_COMMON || after == ACCESS_COMMON {
             return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
@@ -1045,6 +1045,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.constants();
         read.host_access();
+        crate::tuning::shape(&mut read.kept, read.textures.len());
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1111,6 +1112,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    crate::tuning::full_wait();
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

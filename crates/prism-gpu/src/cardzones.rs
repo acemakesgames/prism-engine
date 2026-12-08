@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -104,10 +104,30 @@ use windows::core::Interface;
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`PRISM_CARD_TIMES`
-/// set and not 0).
+/// set and not 0, or while the tuner asks for it, [`live`]).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PRISM_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    LIVE.load(Ordering::Relaxed)
+        || *ON.get_or_init(|| std::env::var("PRISM_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+}
+
+/// Whether the tuner has the card's time summed now, and whether it had it
+/// since the start: the lists then still hold marks to clear.
+static LIVE: AtomicBool = AtomicBool::new(false);
+static EVER: AtomicBool = AtomicBool::new(false);
+/// Where the sums go then.
+static LIVE_FILE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Sums the card's time from here on, every report also into the file
+/// `path`; `None` ends it.
+pub(crate) fn live(path: Option<std::path::PathBuf>) {
+    let on = path.is_some();
+    *LIVE_FILE.lock().unwrap_or_else(|e| e.into_inner()) = path;
+    if on {
+        FRAMES.store(0, Ordering::Relaxed);
+        EVER.store(true, Ordering::Relaxed);
+    }
+    LIVE.store(on, Ordering::Relaxed);
 }
 
 /// `PRISM_CARD_TIMES=lists`: only a timestamp at each list's start and end
@@ -135,7 +155,7 @@ fn traced_at(queue: usize, ticks: u64) -> Option<u64> {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    prism_tracy::ON || times()
+    prism_tracy::ON || EVER.load(Ordering::Relaxed) || times()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -950,7 +970,8 @@ pub(crate) fn report() {
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
-        if let Some(path) = std::env::var_os("PRISM_CARD_FILE") {
+        let live = LIVE_FILE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(path) = live.map(Into::into).or_else(|| std::env::var_os("PRISM_CARD_FILE")) {
             use std::io::Write;
             let mut text = format!("# queue {queue} frames {frames} variant {}\n", crate::forms::now());
             for (name, s) in &sums {
