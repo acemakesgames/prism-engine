@@ -14,9 +14,9 @@
 //!   played, and let go on pause menus, the map, the F10 menu, the title's
 //!   own menus, when the window loses focus, and with F6 (F6 again, or a
 //!   click in the window, takes it back);
-//! - the mouse buttons by seat: on foot, as a passenger and flying, left =
-//!   RT (fire), right = LT (aim); driving, left = RB, right = LB; middle = R3
-//!   everywhere;
+//! - the mouse buttons: left = RT (fire; driving, the throttle), right = LT
+//!   (aim; driving, the brake), middle = R3, in every seat (Darner's are RB
+//!   and LB in the driver's seat; here they drive, as in Larp);
 //! - the keys: Darner's stand-in table (WASD move, I/J/K/L look, Z/C
 //!   triggers, Space, R, Shift and Ctrl, the letters by where they are on
 //!   the keyboard) plus `bindings.ini` (`PRISM_MNK_BINDINGS`, Darner's file
@@ -806,8 +806,8 @@ pub(crate) fn toggle_capture() {
     tracing::info!(wants, "mouse and keyboard: F6");
 }
 
-/// The mouse buttons as the pad, by seat, and the weapon wheel's stick.
-fn mouse_pad(seat: VehicleSeat) -> PadState {
+/// The mouse buttons as the pad, and the weapon wheel's stick.
+fn mouse_pad() -> PadState {
     let mut pad = PadState::default();
     let wheel = mouse_captured() && mousehook::is_radial_wheel_active();
     {
@@ -842,19 +842,8 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
     if mmb {
         pad.buttons |= RIGHT_STICK;
     }
-    if seat == VehicleSeat::Driver {
-        if !wheel {
-            if rmb {
-                pad.buttons |= LEFT_SHOULDER;
-            }
-            if lmb {
-                pad.buttons |= RIGHT_SHOULDER;
-            }
-        }
-    } else {
-        pad.left_trigger = if rmb { 1.0 } else { 0.0 };
-        pad.right_trigger = if lmb { 1.0 } else { 0.0 };
-    }
+    pad.left_trigger = if rmb { 1.0 } else { 0.0 };
+    pad.right_trigger = if lmb { 1.0 } else { 0.0 };
     pad
 }
 
@@ -865,7 +854,7 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
     let k = stand_in_pad(keys, seat);
-    let m = mouse_pad(seat);
+    let m = mouse_pad();
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {
         buttons: k.buttons | m.buttons,
