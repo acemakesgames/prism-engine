@@ -1,16 +1,16 @@
 # Native audio tests
 
-This standalone crate imports the real `crates/larp-hle/src/modules/audio.rs`
-and `larp-formats` codec, allowing the audio tests to run on 64-bit macOS or
+This standalone crate imports the real `crates/prism-hle/src/modules/audio.rs`
+and `prism-formats` codec, allowing the audio tests to run on 64-bit macOS or
 Linux without the Windows renderer. Only HLE export registration, HRESULT
 constants, and the optional diagnostic sleep are stand-ins. On Windows, use
-`cargo test -p larp-hle modules::audio` in the main workspace instead.
+`cargo test -p prism-hle modules::audio` in the main workspace instead.
 
 From the repository root:
 
 ```sh
 cargo test --locked --manifest-path tools/audio-tests/Cargo.toml --lib
-LARP_VOICE_LOG=1 cargo test --locked --manifest-path tools/audio-tests/Cargo.toml --lib --features diagnostics
+PRISM_VOICE_LOG=1 cargo test --locked --manifest-path tools/audio-tests/Cargo.toml --lib --features diagnostics
 ```
 
 The concurrent decoder/mixer test must also run under ThreadSanitizer. An
@@ -27,7 +27,7 @@ cargo +nightly test -Zbuild-std --locked \
   --target aarch64-apple-darwin -- --test-threads=1
 ```
 
-Repeat with `LARP_VOICE_LOG=1` and `--features diagnostics` to exercise
+Repeat with `PRISM_VOICE_LOG=1` and `--features diagnostics` to exercise
 diagnostic context reads alongside concurrent mixer updates.
 The explicit target keeps build scripts and proc macros uninstrumented;
 `--lib` avoids unrelated doctest sanitizer ABI flags. The in-module tests
@@ -44,7 +44,7 @@ The real Windows x64 HLE crate and its tests also passed cross-compilation
 checks with diagnostics enabled:
 
 ```sh
-cargo xwin check --locked -p larp-hle --tests \
+cargo xwin check --locked -p prism-hle --tests \
   --target x86_64-pc-windows-msvc --features diagnostics
 ```
 

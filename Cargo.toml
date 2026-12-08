@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -11,16 +11,16 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-larp-core = { path = "crates/larp-core" }
-larp-pe = { path = "crates/larp-pe" }
-larp-loader = { path = "crates/larp-loader" }
-larp-hle = { path = "crates/larp-hle" }
-larp-gpu = { path = "crates/larp-gpu" }
-larp-shader = { path = "crates/larp-shader" }
-larp-formats = { path = "crates/larp-formats" }
-larp-pipeline = { path = "crates/larp-pipeline" }
-larp-game = { path = "crates/larp-game" }
-larp-tracy = { path = "crates/larp-tracy" }
+prism-core = { path = "crates/prism-core" }
+prism-pe = { path = "crates/prism-pe" }
+prism-loader = { path = "crates/prism-loader" }
+prism-hle = { path = "crates/prism-hle" }
+prism-gpu = { path = "crates/prism-gpu" }
+prism-shader = { path = "crates/prism-shader" }
+prism-formats = { path = "crates/prism-formats" }
+prism-pipeline = { path = "crates/prism-pipeline" }
+prism-game = { path = "crates/prism-game" }
+prism-tracy = { path = "crates/prism-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -65,19 +65,19 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
+# Across crates: every title call enters `prism-hle` and crosses into
+# `prism-gpu`, and without this nothing is inlined over that line.
 lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p larp --features diagnostics`),
+# feature (`cargo build --profile diag -p prism --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
 
 # The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p larp --features tracy`), in its own
+# (`cargo build --profile tracy -p prism --features tracy`), in its own
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"

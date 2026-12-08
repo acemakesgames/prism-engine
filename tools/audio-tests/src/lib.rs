@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 #[cfg(windows)]
-compile_error!("On Windows, run cargo test -p larp-hle modules::audio instead");
+compile_error!("On Windows, run cargo test -p prism-hle modules::audio instead");
 
 #[derive(Debug)]
 pub struct HleExport {
@@ -67,10 +67,10 @@ pub mod Win32 {
 }
 
 // The XMA decoder thread sets the console's floating point mode first.
-#[path = "../../../crates/larp-hle/src/modules/float_mode.rs"]
+#[path = "../../../crates/prism-hle/src/modules/float_mode.rs"]
 mod float_mode;
 
-#[path = "../../../crates/larp-hle/src/modules/audio.rs"]
+#[path = "../../../crates/prism-hle/src/modules/audio.rs"]
 mod audio;
 
 // One existing ABI test references the main workspace module path.
