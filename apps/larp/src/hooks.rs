@@ -890,23 +890,25 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    let _traced = larp_hle::trace::span("phase+", "phase-", u64::from(id));
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let began = crate::recorders::begins();
     let result = original(phase);
+    // SAFETY: the same record, which the title keeps for every frame.
+    unsafe { crate::recorders::took(phase, began) };
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// Detours the title's call of a render phase in the image at `base`, if
+/// it is a build we have it for: what a phase takes to record
+/// (`crate::recorders`) and, in a build that is a profiler's client, the
+/// zones of the card's time grouped by the phase whose work they are. Call
+/// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
-        return;
-    }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
+    const WITHOUT: &str = "what a render phase takes to record is not known";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;

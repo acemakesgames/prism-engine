@@ -896,6 +896,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    crate::trace::closed();
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -1035,6 +1036,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+            let unordered = host.iter().any(|b| b.kind == UAV_BARRIER.kind);
             // SAFETY: the same layout; borrowed resource pointers, never
             // released through this slice.
             let host = unsafe {
@@ -1045,6 +1047,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            if unordered {
+                crate::barriers::constants_too(list);
+            }
         }
     }
     0
@@ -2327,6 +2332,7 @@ fn count_draw() {
     // Leave the native-frame and optional card timing measurements alone.
     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     crate::framewaits::happened(crate::framewaits::Then::Draw);
+    crate::trace::draw();
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,

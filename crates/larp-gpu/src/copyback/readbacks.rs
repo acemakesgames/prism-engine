@@ -489,7 +489,7 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
 pub(crate) fn land(backs: Vec<Back>) {
     let _zone = larp_tracy::zone!("copies back: readback objects land");
     let frame = crate::frame::current();
-    for back in backs {
+    for back in &backs {
         let c = &back.copy;
         let rb = &c.rb;
         #[cfg(feature = "diagnostics")]
@@ -535,6 +535,10 @@ pub(crate) fn land(backs: Vec<Back>) {
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
         add(LANDED_BYTES, c.bytes());
+    }
+    // (Their release stood the landing thread up for milliseconds.)
+    if !backs.is_empty() {
+        crate::host::reap_now(backs.iter().map(|b| b.copy.bytes() as usize).sum(), backs);
     }
 }
 

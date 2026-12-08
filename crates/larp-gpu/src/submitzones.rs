@@ -133,6 +133,9 @@ pub(crate) struct Opened {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    if crate::trace::on() {
+        crate::trace::note("in", place as u64);
+    }
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -143,6 +146,9 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    if crate::trace::on() {
+        crate::trace::note("in", Place::Lock as u64);
+    }
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -153,6 +159,9 @@ pub(crate) fn submission() -> Opened {
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if crate::trace::on() {
+            crate::trace::note("out", 0);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +176,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::trace::on() {
+        crate::trace::note("to", place as u64);
+    }
     if !larp_tracy::ON {
         return;
     }

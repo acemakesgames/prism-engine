@@ -66,6 +66,10 @@ pub mod Win32 {
     }
 }
 
+// The XMA decoder thread sets the console's floating point mode first.
+#[path = "../../../crates/larp-hle/src/modules/float_mode.rs"]
+mod float_mode;
+
 #[path = "../../../crates/larp-hle/src/modules/audio.rs"]
 mod audio;
 

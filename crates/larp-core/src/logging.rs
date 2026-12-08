@@ -66,8 +66,10 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    // Asked for by name, a release build prints its debug lines too.
+    let cap = if std::env::var_os("LARP_LOG").is_some() { CAP.max(LevelFilter::DEBUG) } else { CAP };
     let _ = tracing_subscriber::registry()
-        .with(CAP)
+        .with(cap)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()

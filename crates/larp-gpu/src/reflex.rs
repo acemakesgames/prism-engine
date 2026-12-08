@@ -330,6 +330,7 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::trace::note("tick+", 0);
     let Some(api) = api() else { return };
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
@@ -339,6 +340,7 @@ pub fn tick_begin() {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
+        crate::trace::note("rsleep-", slept);
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
@@ -350,6 +352,7 @@ pub fn tick_begin() {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    crate::trace::note("tick-", 0);
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -362,6 +365,7 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    crate::trace::note("built", 0);
     let frame = TICK.load(Relaxed);
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
@@ -373,6 +377,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::trace::note("posted", token);
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);

@@ -440,6 +440,33 @@ static COUNTS: Counts = Counts {
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
 
+/// Pipelines created from their blobs by how long that took: under 1 ms,
+/// 3, 10, 30, 100, 300 ms, 1 s, 3 s, and more; how many and their
+/// microseconds.
+static LOADS: [[AtomicU64; 2]; 9] = [const { [const { AtomicU64::new(0) }; 2] }; 9];
+
+/// A pipeline was created from its blob of `bytes` in `took`. The slow ones
+/// are said: the driver compiled, though it was given the blob.
+fn loaded_in(took: Duration, bytes: usize) {
+    let us = took.as_micros() as u64;
+    let at = [1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000, 3_000_000].partition_point(|&most| most <= us);
+    LOADS[at][0].fetch_add(1, Relaxed);
+    LOADS[at][1].fetch_add(us, Relaxed);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if us >= 100_000 && SAID.fetch_add(1, Relaxed) < 400 {
+        tracing::info!(ms = us / 1000, bytes, pipeline = label_now(), "pipeline blobs: slow from its blob");
+    }
+}
+
+/// [`LOADS`] as text.
+pub(crate) fn loads_line() -> String {
+    const UP_TO: [&str; 9] = ["1 ms", "3 ms", "10 ms", "30 ms", "100 ms", "300 ms", "1 s", "3 s", "more"];
+    let each = LOADS.iter().zip(UP_TO).map(|(l, up_to)| {
+        format!("{up_to}: {} in {} ms", l[0].load(Relaxed), l[1].load(Relaxed) / 1000)
+    });
+    each.collect::<Vec<_>>().join(", ")
+}
+
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
@@ -475,6 +502,7 @@ pub(crate) fn pipeline(
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
+                    loaded_in(created.elapsed(), blob.len());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {

@@ -248,6 +248,7 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+    let _traced = (ms <= 2 && crate::trace::on()).then(|| crate::trace::span("sleep+", "sleep-", (at as u64) << 8 | u64::from(ms)));
     if !crate::cardzones::times() {
         return sleep();
     }

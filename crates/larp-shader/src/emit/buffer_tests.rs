@@ -310,6 +310,7 @@ mod gpu {
         let shader = HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,
+            mesh_copy: l.mesh_copy,
             user_data: l.user_data,
             static_samplers: Vec::new(),
             samplers: l.samplers,

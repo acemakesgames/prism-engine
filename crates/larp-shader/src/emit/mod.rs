@@ -134,7 +134,8 @@ pub use shader::{
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
-pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{LOOP_REPORT_ENTRIES, RING_BUFFER, loop_report_read, loop_report_slot, ring_slot};
+pub use shader::{PLACE, PLACE_BIAS, SHIFT_AT, SLOT_LISTS, WINDOW_BYTES, WINDOW_FIRST, WINDOWS};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -240,6 +241,10 @@ pub struct HostShader {
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
     pub dxil: Vec<u8>,
+    /// Of a mesh program run as an amplification shader
+    /// ([`translate_split`]; `dxil` is that shader): the mesh shader that
+    /// copies its outputs out of the ring at [`ring_slot`]. Empty otherwise.
+    pub mesh_copy: Vec<u8>,
     /// The user-data dwords the shader reads.
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
@@ -369,6 +374,25 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] of a mesh program's container, run as an amplification shader with a
+/// mesh shader behind it that only copies ([`HostShader::mesh_copy`]): the card keeps
+/// few mesh groups of many outputs running at once, however long they take, and many
+/// amplification groups. For programs that take long.
+pub fn translate_split(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let shader = lower::with_split_mesh(|| translate(container))?;
+    if shader.mesh_copy.is_empty() {
+        return Err(ShaderError::Unsupported { offset: 0, what: "a split form of a program that is no mesh program" });
+    }
+    Ok(shader)
+}
+
+/// [`translate`] of a container (with `split` as [`translate_split`]) in the direct form
+/// ([`SLOT_LISTS`]): the lists of view slots are a constant buffer, a word of theirs holds
+/// its raw view's shift, and constants at fixed offsets are read as constants.
+pub fn translate_direct(container: &[u8], split: bool) -> Result<HostShader, ShaderError> {
+    lower::with_direct(|| if split { translate_split(container) } else { translate(container) })
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -398,6 +422,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
+        mesh_copy: Vec::new(),
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
         static_samplers: Vec::new(),
@@ -1209,6 +1234,7 @@ fn emit_program(
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
+        mesh_copy: l.mesh_copy,
         user_data: l.user_data,
         static_samplers: l
             .samplers

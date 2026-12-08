@@ -96,8 +96,12 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+/// The syncs of the stages that have constants (with DRAW, which the title
+/// does not state).
+const SYNC_CONSTANTS: u32 = SYNC_ALL | 0x2 | 0x8 | 0x10 | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -721,6 +725,22 @@ impl Read {
         }
     }
 
+    /// The kept entries that order a shader's reads also order its reads of
+    /// constants. The title may state what the card wrote as read by shaders
+    /// (SHADER_RESOURCE) and bind it as constants. The normal form reads
+    /// those with raw loads, which such an entry is enough for; a program in
+    /// the direct form (`crate::direct`) and a root constant view read them
+    /// through the constant cache, which it leaves as it was: an RTX 5060
+    /// then returned the bytes from before the write 399 times of 400, and
+    /// none with CONSTANT_BUFFER named too.
+    fn constants(&mut self) {
+        for g in &mut self.kept {
+            if g.sync[1] & SYNC_CONSTANTS != 0 && g.access[1] & (ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS) != 0 {
+                g.access[1] |= ACCESS_CONSTANT_BUFFER;
+            }
+        }
+    }
+
     /// The kept entries whose access pair D3D12 refuses in a global barrier
     /// ([`Global::global_takes`]: the title states them of one buffer)
     /// keep their syncs, which order, and name any access before and
@@ -1023,6 +1043,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.widen();
+        read.constants();
         read.host_access();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1093,6 +1114,13 @@ pub(crate) fn sync_wait(list: &HostList) {
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
+}
+
+/// What an unordered access barrier of the old kind on `list` leaves out:
+/// the constants the card wrote before it ([`Read::constants`]).
+pub(crate) fn constants_too(list: &HostList) {
+    let after = ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_CONSTANT_BUFFER;
+    record(&list.list7, &[Global { sync: [SYNC_ALL_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS, after] }], &[]);
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into

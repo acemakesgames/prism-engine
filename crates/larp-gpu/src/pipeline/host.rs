@@ -354,6 +354,8 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The variant of the forms its program runs in (`Shader::translated_in`).
+    pub(crate) variant: usize,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -361,8 +363,10 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
-    /// It reads its view tables through lists (`t<SLOT_TABLES>`).
+    /// It reads its view tables through lists (`t<SLOT_TABLES>`, or
+    /// `b<SLOT_LISTS>` of a program in the direct form, `crate::direct`).
     pub(crate) lists: bool,
+    pub(crate) direct: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -413,7 +417,7 @@ pub(crate) struct TablePlan {
 impl Plan {
     fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
-        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        use larp_shader::emit::{SLOT_LISTS, SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
@@ -488,7 +492,8 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || host.root_cbvs.contains(&SLOT_LISTS),
+            direct: host.root_cbvs.contains(&SLOT_LISTS),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -506,7 +511,7 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
+        if self.quad { self.shader.quad_translated() } else { self.shader.translated_in(self.variant) }
             .expect("host pipelines are made from translated shaders")
     }
 }
@@ -559,14 +564,21 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
-    /// state `g`, or for one compute shader. With `quad`, the quad mask
-    /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    /// state `g`, or for one compute shader, in `variant` of the forms
+    /// (`crate::forms`). With `quad`, the quad mask variant of the graphics
+    /// one (`super::quad_pipeline`).
+    pub(crate) fn new(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        variant: usize,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
+        let in_variant = |s: &Shader| crate::forms::first_alike(variant, &s.hash, s.stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
             _ => None,
@@ -587,31 +599,37 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => Some(super::quad_mask_stage(first, in_variant(first))?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
+        // Each stage, and what it runs: its program's quad mask variant
+        // (none), or the program in a variant of the forms.
         let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, Some(in_variant(cs)))]
         } else {
+            let split = |ms: &Shader| ms.translated_in(in_variant(ms)).is_some_and(|t| !t.host.mesh_copy.is_empty());
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) if split(ms) => (ms, D3D12_SHADER_VISIBILITY_AMPLIFICATION, Some(in_variant(ms))),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, Some(in_variant(ms))),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, Some(in_variant(vs))),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, (!quad).then(|| in_variant(ps)))));
+            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, Some(0))));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+        fn translation(s: &Shader, runs: Option<usize>) -> Option<&Translated> {
+            match runs {
+                None => s.quad_translated(),
+                Some(variant) => s.translated_in(variant),
+            }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+        for &(s, _, runs) in &stages {
+            translation(s, runs)?;
         }
         let host = host()?;
 
@@ -622,8 +640,8 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+        for &(shader, visibility, runs) in &stages {
+            let translated = translation(shader, runs)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -634,7 +652,8 @@ impl HostPipeline {
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
-                quad,
+                quad: runs.is_none(),
+                variant: runs.unwrap_or(0),
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -715,6 +734,9 @@ impl HostPipeline {
                         });
                         continue;
                     }
+                    // (The lists of a bind are written before it, and their
+                    // scratch chunk by nothing once its list is closed.)
+                    let lists = kind == D3D12_ROOT_PARAMETER_TYPE_CBV && slot == larp_shader::emit::SLOT_LISTS;
                     out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
@@ -722,7 +744,11 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: if lists {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                } else {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                },
                             },
                         },
                         ShaderVisibility: visibility,
@@ -756,7 +782,7 @@ impl HostPipeline {
             }
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, runs)| translation(s, runs)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -835,16 +861,35 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
+            // A split program's mesh shader (`crate::splitmesh`): its program is `code(0)`, an
+            // amplification shader then.
+            let copy = &translation(stages[0].0, stages[0].2)?.host.mesh_copy;
+            let pixels = if crate::forms::no_pixels(variant) { D3D12_SHADER_BYTECODE::default() } else { code(1) };
+            let name = if copy.is_empty() {
+                super::blobs::name(
+                    "mesh triangles",
+                    &root_blob,
+                    &[&code_bytes(&code(0)), &code_bytes(&pixels)],
+                    &state,
+                )
+            } else {
+                super::blobs::name(
+                    "split mesh triangles",
+                    &root_blob,
+                    &[&code_bytes(&code(0)), &copy[..], &code_bytes(&pixels)],
+                    &state,
+                )
+            };
+            let (amp, ms) = if copy.is_empty() {
+                (D3D12_SHADER_BYTECODE::default(), code(0))
+            } else {
+                let ms = D3D12_SHADER_BYTECODE { pShaderBytecode: copy.as_ptr().cast(), BytecodeLength: copy.len() };
+                (code(0), ms)
+            };
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, amp, ms, pixels, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -880,8 +925,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = stages.get(1).and_then(|&(s, _, runs)| translation(s, runs));
+            let vs = &translation(stages[0].0, stages[0].2)?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -1174,6 +1219,7 @@ fn graphics_depth_bounds_pipeline(
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
+    amp: D3D12_SHADER_BYTECODE,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
@@ -1197,7 +1243,7 @@ fn mesh_pipeline(
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
     let build = |depth: Sub<_>| {
-        let mut stream = Stream {
+        let stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
@@ -1213,10 +1259,10 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        with_amplification(device, stream, amp, name)
     };
     if depth_bounds {
-        let mut stream = Stream {
+        let stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
@@ -1232,10 +1278,30 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        with_amplification(device, stream, amp, name)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// The mesh pipeline of `stream`, with the amplification shader `amp` if there is one (a
+/// pipeline without keeps the stream, and so the blob, it had).
+fn with_amplification<S>(
+    device: &ID3D12Device,
+    mut stream: S,
+    amp: D3D12_SHADER_BYTECODE,
+    name: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    #[repr(C)]
+    struct Amplified<S> {
+        stream: S,
+        amp: Sub<D3D12_SHADER_BYTECODE>,
+    }
+    if amp.pShaderBytecode.is_null() {
+        return stream_pipeline(device, &mut stream, name, "mesh");
+    }
+    let mut stream = Amplified { stream, amp: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, amp) };
+    stream_pipeline(device, &mut stream, name, "mesh")
 }
 
 /// The bytes of shader code (none for an absent stage).

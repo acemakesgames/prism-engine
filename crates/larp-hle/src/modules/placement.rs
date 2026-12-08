@@ -60,6 +60,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
+use super::float_mode::{console_float_mode, flush_denormals};
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
@@ -308,9 +309,27 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run (the module's text), and gives it the console's floating
+/// point mode ([`console_float_mode`]). Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Where a title image's new thread starts: the console's floating point
+/// mode first, then the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
+    // thread alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    start(parameter)
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -338,6 +357,23 @@ fn report() {
     );
 }
 
+/// The title's priority for a thread, passed on (said for a trace: which
+/// routine of the title's a thread runs, by the block its own start routine
+/// takes, and the priority).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if larp_gpu::trace::on() {
+        let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+        let routine = MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|m| m.0 == id).map_or(0, |m| m.1);
+        tracing::info!("title thread {id}: runs title+{routine:#x}, priority {priority}");
+    }
+    set(thread, priority)
+}
+
+/// The threads the title made (with a trace on), each with the offset of
+/// the routine in its start block.
+static MADE: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
@@ -353,10 +389,42 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let routine = if larp_gpu::trace::on() && flags & CREATE_SUSPENDED != 0 && !parameter.is_null() {
+        // SAFETY: the title's block for its start routine: what to run, its
+        // argument, the thread.
+        let routine = unsafe { *(parameter as *const usize) };
+        crate::runtime::main_image().map_or(0, |base| routine.wrapping_sub(base))
+    } else {
+        0
+    };
+    // The title's start routine behind ours, which sets the console's
+    // floating point mode first ([`title_start`]).
+    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: the title passes a thread start routine.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
+    } else {
+        (start, parameter, None)
+    };
+    let free_if_not_made = |thread: *mut c_void| {
+        if thread.is_null()
+            && let Some(wrapped) = wrapped
+        {
+            // SAFETY: no thread was made to take it.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+        thread
+    };
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        if routine != 0 && !id.is_null() && !thread.is_null() {
+            // SAFETY: the title's out parameter, just written.
+            MADE.lock().unwrap_or_else(|e| e.into_inner()).push((unsafe { *id }, routine));
+        }
+        return thread;
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
@@ -508,6 +576,57 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(SetThreadPriority),
+            hle_export!(CreateThread),
+        ],
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod float_tests {
+    use super::*;
+    use crate::modules::float_mode::FTZ_DAZ;
+
+    fn mxcsr() -> u32 {
+        let mut csr = 0u32;
+        // SAFETY: reads this thread's SSE control word.
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
+        csr
+    }
+
+    extern "system" fn report(out: *mut c_void) -> u32 {
+        // A denormal times one: kept with the bits off, zero with them on.
+        let tiny = std::hint::black_box(f32::from_bits(1));
+        // SAFETY: the test passes a `[u32; 2]` that outlives the thread.
+        unsafe { out.cast::<[u32; 2]>().write([mxcsr(), (tiny * std::hint::black_box(1.0f32)).to_bits()]) };
+        7
+    }
+
+    /// A title thread starts with denormals flushed, and its own routine
+    /// gets its parameter and gives its exit code.
+    #[test]
+    fn title_threads_flush_denormals() {
+        let mut seen = [0u32; 2];
+        let thread = CreateThread(
+            std::ptr::null(),
+            0,
+            report as *const c_void,
+            (&raw mut seen).cast(),
+            0,
+            std::ptr::null_mut(),
+        );
+        assert!(!thread.is_null());
+        let wait = host!("kernel32.dll", "WaitForSingleObject": extern "system" fn(*mut c_void, u32) -> u32);
+        let code = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
+        assert_eq!(wait(thread, 10_000), 0);
+        let mut exit = 0;
+        assert!(code(thread, &mut exit) != 0);
+        assert_eq!(exit, 7);
+        assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
+        assert_eq!(seen[1], 0, "the denormal was kept");
+        host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
     }
 }

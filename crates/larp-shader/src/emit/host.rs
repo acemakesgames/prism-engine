@@ -578,6 +578,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
             crate::native::HwStage::Vs
         },
         dxil: s.finish(),
+        mesh_copy: Vec::new(),
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),

@@ -91,7 +91,8 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12GraphicsCommandList, ID3D12QueryHeap,
     ID3D12Resource,
 };
@@ -109,6 +110,28 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// `LARP_CARD_TIMES=lists`: only a timestamp at each list's start and end
+/// (the card's time as a whole and the time between lists, at next to no
+/// cost), no sums by program.
+fn light() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| value == "lists"))
+}
+
+/// The performance counter's time in nanoseconds of `ticks` on host queue
+/// `queue`'s clock (the trace's time; read against ours every second).
+fn traced_at(queue: usize, ticks: u64) -> Option<u64> {
+    static READ: [Mutex<Option<(std::time::Instant, u64, u64, u64)>>; 2] = [const { Mutex::new(None) }; 2];
+    let mut read = READ[queue].lock().unwrap_or_else(|e| e.into_inner());
+    if read.as_ref().is_none_or(|r| r.0.elapsed().as_secs() >= 1) {
+        let (card, ours, hz) = crate::host::host()?.queue_clocks(queue)?;
+        *read = Some((std::time::Instant::now(), card, ours * 100, hz.max(1)));
+    }
+    let &(_, card, ours, hz) = read.as_ref()?;
+    let ns = (i128::from(ticks) - i128::from(card)) * 1_000_000_000 / i128::from(hz);
+    Some((i128::from(ours) + ns) as u64)
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -118,13 +141,19 @@ fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() && !light()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if light() {
+        2
+    } else if times() {
+        4095
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -167,6 +196,18 @@ struct Stamps {
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
+    /// probe: pipeline statistics of the first [`STATS`] marks.
+    stats: Option<(ID3D12QueryHeap, ID3D12Resource, *const u64)>,
+}
+
+/// probe: marks with statistics in a list.
+const STATS: usize = 1024;
+/// probe: words of one D3D12_QUERY_DATA_PIPELINE_STATISTICS1.
+const WORDS: usize = 14;
+
+fn stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CARD_STATS").is_ok_and(|v| v == "1"))
 }
 
 /// A place in a list where its work became another kind.
@@ -252,7 +293,26 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    let stats = (stats_on() && count > 3).then(|| {
+        let (mut heap, mut back): (Option<ID3D12QueryHeap>, Option<ID3D12Resource>) = (None, None);
+        let mut at = std::ptr::null_mut();
+        let desc = D3D12_RESOURCE_DESC { Width: (STATS * WORDS * 8) as u64, ..desc };
+        // SAFETY: plain object creation; a read-back buffer may stay mapped.
+        unsafe {
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: STATS as u32, NodeMask: 0 },
+                    &mut heap,
+                )
+                .ok()?;
+            device
+                .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                .ok()?;
+            back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        }
+        Some((heap?, back?, at.cast::<u64>().cast_const()))
+    });
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, stats: stats.flatten() })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -260,7 +320,7 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    if !on() || (light() && list.zones.key.load(Ordering::Relaxed) != 0) {
         return;
     }
     let scope = SCOPE.get();
@@ -304,6 +364,17 @@ fn marked(
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        if let Some((heap, ..)) = &stamps.stats {
+            // SAFETY: an open list and its own heap.
+            unsafe {
+                if at > 0 && at <= STATS as u32 {
+                    list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, at - 1);
+                }
+                if at < STATS as u32 {
+                    list.BeginQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, at);
+                }
+            }
+        }
     }
     m.marks.push(Mark { scope, name });
 }
@@ -333,6 +404,12 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
+        if let Some((heap, back, _)) = &stamps.stats {
+            if count <= STATS as u32 {
+                list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, count - 1);
+            }
+            list.ResolveQueryData(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, count.min(STATS as u32), back, 0);
+        }
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
         if probed {
             let half = u64::from(stamps.count) * 8;
@@ -353,7 +430,8 @@ const PROBE_EVERY: u64 = 8;
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// What the measured read-backs took since the last report, per host queue.
-static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; 2];
+static READ_BACKS: [Mutex<Sum>; 2] =
+    [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0, stats: [0; WORDS] }) }; 2];
 
 /// A list of the layer's own ([`layer`]), one recording of it: its one
 /// mark, the host queue that runs it, and where among its submission's
@@ -630,7 +708,12 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
-        sum(queue, &m.marks, t);
+        // SAFETY: as above, for the statistics.
+        let s = stamps
+            .stats
+            .as_ref()
+            .map(|(_, _, at)| unsafe { std::slice::from_raw_parts(*at, m.marks.len().min(STATS) * WORDS) });
+        sum(queue, &m.marks, t, s.unwrap_or(&[]));
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -638,6 +721,12 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
         if m.probed {
             READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
             end = end.max(t[m.closed]);
+        }
+        if crate::trace::on()
+            && let (Some(from), Some(to)) = (traced_at(queue, t[0]), traced_at(queue, end))
+        {
+            crate::trace::note_at(from, 1 + queue as u32, "g+", sent.submission);
+            crate::trace::note_at(to, 1 + queue as u32, "g-", sent.submission);
         }
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
             start: t[0],
@@ -678,13 +767,14 @@ struct Sum {
     stretches: u64,
     ticks: u64,
     longest: u64,
+    stats: [u64; WORDS],
 }
 
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+fn sum(queue: usize, marks: &[Mark], t: &[u64], stats: &[u64]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
@@ -696,6 +786,9 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        if let Some(w) = stats.get(k * WORDS..(k + 1) * WORDS) {
+            s.stats.iter_mut().zip(w).for_each(|(a, b)| *a += b);
+        }
     }
 }
 
@@ -855,6 +948,20 @@ pub(crate) fn report() {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
+            }
+        }
+        if let Some(path) = std::env::var_os("LARP_CARD_FILE") {
+            use std::io::Write;
+            let mut text = format!("# queue {queue} frames {frames} variant {}\n", crate::forms::now());
+            for (name, s) in &sums {
+                text += &format!("{name}\t{:.5}\t{:.2}\t{:.4}", ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest));
+                for w in s.stats {
+                    text += &format!("\t{:.1}", w as f64 / frames);
+                }
+                text.push('\n');
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+                let _ = f.write_all(text.as_bytes());
             }
         }
         all.extend(

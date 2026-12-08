@@ -465,9 +465,14 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
-        // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
+        // The old version is garbage now; a crash here leaves it for later
+        // ([`current`] removes it). On a thread of its own: the title's main
+        // thread waits for this call, and the removal took half a second
+        // while the disk was busy.
+        if let Some(old) = current {
+            std::thread::spawn(move || {
+                let _ = std::fs::remove_dir_all(&old.dir);
+            });
         }
         S_OK
     }

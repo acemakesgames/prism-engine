@@ -61,7 +61,9 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    translated: OnceLock<Option<Translated>>,
+    /// By the variant of the forms (`crate::forms`) that is the first with
+    /// the program's form.
+    translated: [OnceLock<Option<Translated>>; crate::forms::MOST],
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
 }
@@ -110,7 +112,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
-                translated: OnceLock::new(),
+                translated: Default::default(),
                 quad: OnceLock::new(),
             })
         })
@@ -138,14 +140,33 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
-    /// The translation, made on first use; a shader that does not
-    /// translate is logged once.
+    /// The translation in the first variant of the forms, made on first
+    /// use; a shader that does not translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        self.translated_in(0)
+    }
+
+    /// The translation in `variant` of the forms (`crate::forms`), the
+    /// first one with the program's form.
+    pub(crate) fn translated_in(&self, variant: usize) -> Option<&Translated> {
         timed(
-            &self.translated,
+            &self.translated[variant],
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let crate::forms::Form { split, direct } = crate::forms::of(variant, &self.hash, self.stage);
+                let mut done = Err(String::new());
+                for form in [Form::Own { split, direct }, Form::Own { split, direct: false }, Form::Normal] {
+                    if matches!(form, Form::Own { split: false, direct: false }) {
+                        continue;
+                    }
+                    done = translate(&self.container, form);
+                    match &done {
+                        Err(e) if !matches!(form, Form::Normal) => {
+                            tracing::warn!(hash = %self.hash, stage = self.stage, ?form, error = %e, "shader: refused in this form");
+                        }
+                        _ => break,
+                    }
+                }
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -277,7 +298,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, Form::QuadMasked);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -355,16 +376,18 @@ fn depth_first(container: &[u8]) -> bool {
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+pub(crate) fn quad_mask_stage(first: &Shader, variant: usize) -> Option<Arc<Shader>> {
+    let of = &first.translated_in(variant)?.host;
+    let writer = if of.mesh_copy.is_empty() { &of.dxil } else { &of.mesh_copy };
+    let host = match larp_shader::emit::quad_mask_ps(writer) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
             return None;
         }
     };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let translated: [OnceLock<Option<Translated>>; crate::forms::MOST] = Default::default();
+    let _ = translated[0].set(Some(Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -396,9 +419,20 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+/// The forms a program is translated in.
+#[derive(Debug, Clone, Copy)]
+enum Form {
+    Normal,
+    /// The quad mask variant of a pixel program
+    /// (`larp_shader::emit::translate_quad_masked`).
+    QuadMasked,
+    /// A long mesh program as an amplification shader (`crate::splitmesh`),
+    /// a program in the direct form (`crate::direct`), or both.
+    Own { split: bool, direct: bool },
+}
+
+/// The translation of `container` in `form`.
+fn translate(container: &[u8], form: Form) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -407,10 +441,11 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match form {
+        Form::QuadMasked => crate::shader_cache::host_shader_quad_masked(container)?,
+        Form::Own { split, direct: true } => crate::shader_cache::host_shader_direct(container, split)?,
+        Form::Own { split: true, .. } => crate::shader_cache::host_shader_split(container)?,
+        _ => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }

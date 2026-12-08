@@ -49,6 +49,9 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// It in the run's other variants of the forms (`crate::forms`), made
+    /// with it where a program of it has another form there: a test's.
+    others: [OnceLock<HostPipeline>; crate::forms::MOST - 1],
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -85,6 +88,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            others: Default::default(),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -105,6 +109,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            others: Default::default(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -140,10 +145,10 @@ impl Pending {
             done.notify_all();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+        let host_in = |variant| match &self.base {
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, variant),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true, variant);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -152,6 +157,7 @@ impl Pending {
                 made
             }
         };
+        let host = || host_in(0);
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
@@ -196,6 +202,16 @@ impl Pending {
             asked
         };
         if keep {
+            for variant in 1..crate::forms::count() {
+                let own = |s: &Arc<Shader>| crate::forms::first_alike(variant, &s.hash, s.stage) != 0;
+                let bare = crate::forms::no_pixels(variant) && self.shaders.iter().any(|s| s.stage == "mesh");
+                if made.is_some()
+                    && (bare || self.shaders.iter().any(own))
+                    && let Some(other) = host_in(variant)
+                {
+                    let _ = self.others[variant - 1].set(other);
+                }
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
@@ -595,7 +611,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get()?.as_ref();
+    match crate::forms::now() {
+        0 => made,
+        variant => p.others[variant - 1].get().or(made),
+    }
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -737,6 +757,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             }
         }
     }
+    let _boost = (!holding_input()).then(crate::background::boost);
     let started = Instant::now();
     let here = claim(p);
     if here {
@@ -1166,7 +1187,6 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
@@ -1176,7 +1196,7 @@ fn listed() {
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
+        super::created::visit_list(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1184,7 +1204,7 @@ fn listed() {
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
-                continue;
+                return;
             };
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
@@ -1195,9 +1215,9 @@ fn listed() {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
-        }
+        });
         tracing::info!(
-            listed = list.len(),
+            listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),

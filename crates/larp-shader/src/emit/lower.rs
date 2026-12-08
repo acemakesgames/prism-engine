@@ -58,6 +58,8 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+    /// See [`super::HostShader::mesh_copy`].
+    pub mesh_copy: Vec<u8>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -339,6 +341,9 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// The direct form's constant buffer view of a table's constant view
+    /// and its first row there ([`Self::constants_window`]), likewise.
+    windows: HashMap<(usize, Site, u8), (V, V)>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2419,6 +2424,31 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_split_mesh`].
+    static SPLIT_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_direct`].
+    static DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with programs lowered in the direct form
+/// ([`super::translate_direct`], [`super::shader::SLOT_LISTS`]). Every other
+/// translation is as before.
+pub(super) fn with_direct<R>(f: impl FnOnce() -> R) -> R {
+    let was = DIRECT.replace(true);
+    let r = f();
+    DIRECT.set(was);
+    r
+}
+
+/// Runs `f` with mesh programs lowered as amplification shaders that leave
+/// their outputs in the card's memory for a mesh shader to copy out
+/// ([`super::translate_split`], [`super::shader::Split`]). Every other
+/// translation is as before.
+pub(super) fn with_split_mesh<R>(f: impl FnOnce() -> R) -> R {
+    let was = SPLIT_MESH.replace(true);
+    let r = f();
+    SPLIT_MESH.set(was);
+    r
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -2756,6 +2786,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.direct = DIRECT.get();
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -2983,6 +3014,10 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if SPLIT_MESH.get() {
+                s.split = Some(super::shader::Split { lds: s.lds_dwords, at: None });
+                s.lds_dwords += 3;
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -3023,6 +3058,7 @@ impl<'a> Lower<'a> {
             // `LARP_MESH_COUNTS=exact`: the first block after the request that every thread
             // passes once, with a barrier ahead of every export the request does not dominate.
             if mesh_counts_exact()
+                && !SPLIT_MESH.get()
                 && let [a] = alloc[..]
                 && s.lds_dwords + 2 <= MESH_GROUP_DWORDS
                 && let Some((all, once)) = every_thread_blocks(x.st).zip(once_per_thread(x.st))
@@ -3140,6 +3176,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            windows: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -3942,6 +3979,9 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        if let Some(why) = self.s.direct_refused {
+            return Err(unsupported(0, why));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3953,13 +3993,14 @@ impl<'a> Lower<'a> {
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
-        let dxil = {
+        let (dxil, mesh_copy) = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            if self.s.split.is_some() { self.s.finish_split() } else { (self.s.finish(), Vec::new()) }
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
+            mesh_copy,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -6392,6 +6433,9 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if self.s.split.is_some() {
+            return self.split_prologue();
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -6515,6 +6559,101 @@ impl<'a> Lower<'a> {
             self.s
                 .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
             self.end_guarded(at, &[]);
+        }
+    }
+
+    /// A mesh program run as an amplification shader
+    /// ([`super::shader::Split`]): lane 0 takes the group's slot in the
+    /// ring, and every primitive starts culled (all indices 0).
+    fn split_prologue(&mut self) -> Result<(), Why> {
+        let slot = self.s.slot().ok_or("a split mesh program with an output without a row")?;
+        let split = self.s.split.expect("split");
+        let ring = self.s.ring_handle();
+        let lds = self.s.lds();
+        let flat = self.mesh_thread();
+        let (void, i32t) = (self.s.t.void, self.s.t.i32);
+        let z = self.s.m.i32(0);
+        let word = |l: &mut Self, k: u32| {
+            let (c, k) = (l.cur, l.s.m.i32(split.lds + k));
+            l.s.m.element(c, lds, k)
+        };
+        let first = self.s.m.cmp(self.cur, pred::EQ, flat, z);
+        let at = self.begin_guarded(Some(first));
+        let (counter, bytes) = (self.s.m.i32(super::shader::RING_COUNTER), self.s.m.i32(slot.bytes()));
+        let undef = self.s.m.undef(i32t);
+        // (atomic operation 0: add)
+        let args = [ring, z, counter, undef, undef, bytes];
+        let taken = self.s.call_op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+        for (k, v) in [taken, z, z].into_iter().enumerate() {
+            let p = word(self, k as u32);
+            self.s.m.store(self.cur, p, v);
+        }
+        self.end_guarded(at, &[]);
+        // (the group meets, its stores to group memory seen by all)
+        let mode = self.s.m.i32(9);
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let p = word(self, 0);
+        let taken = self.s.m.load(self.cur, p);
+        let mask = self.s.m.i32(super::shader::RING_BYTES - 256);
+        let base = self.s.m.bin(self.cur, Bin::And, taken, mask);
+        self.s.split = Some(super::shader::Split { at: Some((ring, base)), ..split });
+        let threads = self.s.threads.expect("mesh")[0];
+        let guard = (threads > slot.primitives).then(|| {
+            let n = self.s.m.i32(slot.primitives);
+            self.s.m.cmp(self.cur, pred::IULT, flat, n)
+        });
+        let at = self.begin_guarded(guard);
+        let to = self.split_place(slot.indices(), 4);
+        self.s.ring_store(self.cur, ring, to, &[z]);
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Byte `first` + this lane's index x `stride` of the group's slot in
+    /// the ring.
+    fn split_place(&mut self, first: u32, stride: u32) -> V {
+        let flat = self.mesh_thread();
+        let (_, base) = self.s.split.and_then(|s| s.at).expect("prologue");
+        let c = self.cur;
+        let (first, stride) = (self.s.m.i32(first), self.s.m.i32(stride));
+        let x = self.s.m.bin(c, Bin::Mul, flat, stride);
+        let x = self.s.m.bin(c, Bin::Add, x, base);
+        self.s.m.bin(c, Bin::Add, x, first)
+    }
+
+    /// Raises dword `k` of a split program's group memory to `n`.
+    fn split_count(&mut self, k: u32, n: V) {
+        let split = self.s.split.expect("split");
+        let lds = self.s.lds();
+        let (c, k) = (self.cur, self.s.m.i32(split.lds + k));
+        let p = self.s.m.element(c, lds, k);
+        self.s.m.atomic(c, super::bitcode::Rmw::UMax, p, n);
+    }
+
+    /// A split program's outputs of one export, (row, column, dword) each,
+    /// to the lane's vertex or primitive in the ring: neighbours together.
+    fn split_stores(&mut self, mut stores: Vec<(u32, u8, V)>, primitive: bool, position: bool) {
+        let slot = self.s.slot().expect("prologue");
+        let (ring, _) = self.s.split.and_then(|s| s.at).expect("prologue");
+        stores.sort_by_key(|s| (s.0, s.1));
+        let mut i = 0;
+        while i < stores.len() {
+            let (row, col, _) = stores[i];
+            let mut values = vec![stores[i].2];
+            while let Some(&(r, c, v)) = stores.get(i + values.len())
+                && r == row
+                && usize::from(c) == usize::from(col) + values.len()
+            {
+                values.push(v);
+            }
+            i += values.len();
+            let to = self.split_place(slot.row(row, primitive) + u32::from(col) * 4, 16);
+            self.s.ring_store(self.cur, ring, to, &values);
+        }
+        if position {
+            let (flat, one) = (self.mesh_thread(), self.s.m.i32(1));
+            let n = self.s.m.bin(self.cur, Bin::Add, flat, one);
+            self.split_count(1, n);
         }
     }
 
@@ -8527,6 +8666,30 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // The direct form: as constants, from the window that holds them.
+        if let Some(base) = constant
+            && base.saturating_add(4 * count) <= super::shader::WINDOW_BYTES
+            && let Some((h, first)) = self.constants_window(src)?
+        {
+            self.note_constants(src, Some(base + 4 * count));
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let byte = base + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
+                    None => {
+                        let ri = self.s.m.i32(byte >> 4);
+                        let ri = self.s.m.bin(c, Bin::Add, first, ri);
+                        let r = self.cbuffer_row(h, ri);
+                        rows.insert(byte >> 4, r);
+                        r
+                    }
+                };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
@@ -8939,6 +9102,12 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// Row `row` of constant buffer `h`, in the current block.
+    fn cbuffer_row(&mut self, h: V, row: V) -> V {
+        let (c, ret) = (self.cur, self.s.t.cbuf_ret);
+        self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[h, row])
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -9565,9 +9734,28 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            // (A raw view's word has its shift beside the slot.)
+            if self.s.direct && matches!(props.0 & 0xff, 11 | 12) && self.through_tables(src, false) {
+                let slot = self.s.m.i32((1 << super::shader::SHIFT_AT) - 1);
+                return self.s.m.bin(self.cur, Bin::And, index, slot);
+            }
             return index;
         }
-        if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
+        if self.through_tables(src, false) {
+            self.all_tabled(src);
+            self.in_heap(index).1
+        } else {
+            index
+        }
+    }
+
+    /// The direct form: a raw view picked from a table or the view heap by
+    /// one index is refused, as a list's word has the view's shift and a
+    /// heap's index has not.
+    fn all_tabled(&mut self, src: &Source) {
+        if self.s.direct && !self.through_tables(src, true) {
+            self.s.direct_refused = Some("a raw view chosen between a table's and the view heap's");
+        }
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -9641,11 +9829,78 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
+        if self.s.direct {
+            let bits = self.s.m.i32((1 << super::shader::SHIFT_AT) - 1);
+            let slot = self.s.m.bin(c, Bin::And, entry, bits);
+            let slot = self.s.m.select(c, in_heap, heap_view, slot);
+            let offset = self.place_offset(entry);
+            return (in_heap, slot, offset);
+        }
         let slot = self.s.m.select(c, in_heap, heap_view, entry);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
         (in_heap, slot, offset)
+    }
+
+    /// The direct form: the byte in the heap view at which the bytes the
+    /// word `entry` places in it begin ([`super::shader::PLACE`]); past the
+    /// view's end for any other word.
+    fn place_offset(&mut self, entry: V) -> V {
+        let c = self.cur;
+        // (The shift drops what stands above the place.)
+        let four = self.s.m.i32(4);
+        let offset = self.s.m.bin(c, Bin::Shl, entry, four);
+        let bias = self.s.m.i32((super::shader::PLACE_BIAS << 4).wrapping_neg());
+        self.s.m.bin(c, Bin::Add, offset, bias)
+    }
+
+    /// The direct form: the constant buffer view that shows the constants
+    /// of the constant view `src` names in a descriptor table, and the row
+    /// in it at which they begin, in the current block; their first
+    /// [`super::shader::WINDOW_BYTES`] bytes lie in it
+    /// ([`super::shader::SLOT_LISTS`]). None in the normal form, for a
+    /// constant view that is not a table's, and for one the lanes may each
+    /// have their own of.
+    fn constants_window(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+        if !self.s.direct || !self.through_tables(src, true) {
+            return Ok(None);
+        }
+        let entry = match src {
+            Source::Loaded { load, .. } if self.x.res.waterfall.loads.contains(load) => return Ok(None),
+            Source::Loaded { load, first } => {
+                let key = (self.cur, *load, *first);
+                if let Some(&found) = self.windows.get(&key) {
+                    return Ok(Some(found));
+                }
+                self.heap_index(*load, *first, false)?
+            }
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            Source::Select { scc, args } => self.select_index(*scc, args, false)?,
+            _ => return Ok(None),
+        };
+        let c = self.cur;
+        let slot = self.window_of(entry);
+        let base = self.s.m.i32(super::shader::heap_view_slot());
+        let slot = self.s.m.bin(c, Bin::Add, slot, base);
+        let rows = self.s.m.i32(super::shader::WINDOW_BYTES / 16 - 1);
+        let first_row = self.s.m.bin(c, Bin::And, entry, rows);
+        // (Within the heap's dynamic slots whatever the word: 17 bits.)
+        let h = self.s.heap_handle_in(c, slot, false, (13, 0x1_0000));
+        if let Source::Loaded { load, first } = src {
+            self.windows.insert((c, *load, *first), (h, first_row));
+        }
+        Ok(Some((h, first_row)))
+    }
+
+    /// Bits 11 to 27 of the word `entry`: the direct form's constant buffer
+    /// view, counted from [`super::shader::heap_view_slot`].
+    fn window_of(&mut self, entry: V) -> V {
+        let c = self.cur;
+        let eleven = self.s.m.i32((super::shader::WINDOW_BYTES / 16).trailing_zeros());
+        let window = self.s.m.bin(c, Bin::LShr, entry, eleven);
+        let bits = self.s.m.i32(0x1_ffff);
+        self.s.m.bin(c, Bin::And, window, bits)
     }
 
     /// Whether a descriptor `src` picks from is loaded through a root
@@ -9726,8 +9981,22 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let (in_heap, slot, offset) = self.in_heap(entry);
-        let at = self.s.m.select(c, in_heap, offset, zero);
+        let (slot, at) = if self.s.direct {
+            // Past the windows: a constant buffer view of the constants
+            // alone, the raw view of them before it.
+            let window = self.window_of(entry);
+            let end = self.s.m.i32(super::shader::WINDOW_FIRST + super::shader::WINDOWS);
+            let own = self.s.m.cmp(c, pred::IUGE, window, end);
+            let before = self.s.m.i32(super::shader::heap_view_slot() - 1);
+            let own_slot = self.s.m.bin(c, Bin::Add, window, before);
+            let heap_view = self.s.m.i32(super::shader::heap_view_slot());
+            let slot = self.s.m.select(c, own, own_slot, heap_view);
+            let offset = self.place_offset(entry);
+            (slot, self.s.m.select(c, own, zero, offset))
+        } else {
+            let (in_heap, slot, offset) = self.in_heap(entry);
+            (slot, self.s.m.select(c, in_heap, offset, zero))
+        };
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
@@ -10015,8 +10284,18 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
+        self.all_tabled(src);
         let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
+        let shift = if self.s.direct {
+            // Beside the slot, over 4.
+            let c = self.cur;
+            let down = self.s.m.i32(super::shader::SHIFT_AT - 2);
+            let shift = self.s.m.bin(c, Bin::LShr, index, down);
+            let twelve = self.s.m.i32(12);
+            self.s.m.bin(c, Bin::And, shift, twelve)
+        } else {
+            self.shift_at(index)
+        };
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -10174,6 +10453,19 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        // The direct form: a view the code loads from a fixed place of its
+        // table is a component of a fixed row behind its list's first.
+        let k = (a.offset / 4 + u32::from(first)) / 8;
+        if self.s.direct
+            && root == RootType::Table
+            && !sampler
+            && a.dynamic.is_none()
+            && !self.x.res.waterfall.loads.contains(&load)
+            && k < 1 << 14
+            && let Val::I32(user) = self.user(a.param, 0)
+        {
+            return Ok(self.list_word(user, k));
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -10202,6 +10494,23 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, addr, sampler))
     }
 
+    /// The direct form: word `k` of the list of the view table whose
+    /// user-data dword is `user` ([`super::shader::SLOT_LISTS`]), in the
+    /// current block.
+    fn list_word(&mut self, user: V, k: u32) -> V {
+        let c = self.cur;
+        // (16 bytes times 8)
+        let seven = self.s.m.i32(7);
+        let mut row = self.s.m.bin(c, Bin::LShr, user, seven);
+        if k >= 4 {
+            let rows = self.s.m.i32(k / 4);
+            row = self.s.m.bin(c, Bin::Add, row, rows);
+        }
+        let h = self.s.root_cbv_handle(super::shader::SLOT_LISTS);
+        let r = self.cbuffer_row(h, row);
+        self.s.m.extract(c, r, k % 4)
+    }
+
     /// The heap index of the descriptor at byte `addr` of what a root
     /// parameter of type `root` points at, in the current block: `addr`
     /// over the descriptor size. A view table's descriptor is the slot in
@@ -10221,6 +10530,10 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
+                if self.s.direct {
+                    let h = self.s.root_cbv_handle(super::shader::SLOT_LISTS);
+                    return self.cbuffer_dword(h, byte);
+                }
                 let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
                 let iu = self.s.m.undef(i32t);
                 let mask = self.s.m.i8(1);
@@ -14648,6 +14961,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let split = self.s.split.is_some();
+        let mut split_stores = Vec::new();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -14665,6 +14980,10 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            if split {
+                split_stores.push((el.row.ok_or("a split mesh output without a row")?, el.col + col, x));
+                continue;
+            }
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -14694,6 +15013,9 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        if split {
+            self.split_stores(split_stores, primitive, matches!(e.target, Target::Position(0)));
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -14742,6 +15064,25 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if let Some(split) = self.s.split {
+            let mut word = indices[0];
+            for (k, &i) in indices.iter().enumerate().skip(1) {
+                let shift = self.s.m.i32(10 * k as u32);
+                let i = self.s.m.bin(c, Bin::Shl, i, shift);
+                word = self.s.m.bin(c, Bin::Or, word, i);
+            }
+            let word = self.s.m.select(c, culled, z, word);
+            let (ring, _) = split.at.expect("prologue");
+            let place = self.s.slot().expect("prologue").indices();
+            let to = self.split_place(place, 4);
+            self.s.ring_store(c, ring, to, &[word]);
+            let one = self.s.m.i32(1);
+            let n = self.s.m.bin(c, Bin::Add, flat, one);
+            let n = self.s.m.select(c, culled, z, n);
+            self.split_count(2, n);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let mut args = vec![flat];
         for i in indices {

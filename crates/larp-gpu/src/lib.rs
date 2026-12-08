@@ -17,6 +17,7 @@
 
 mod submitzones;
 pub mod framewaits;
+pub mod trace;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -29,6 +30,10 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod splitmesh;
+mod direct;
+mod background;
+mod forms;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
@@ -91,6 +96,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+pub mod recording;
 pub mod reflex;
 pub mod regions;
 pub mod resource;

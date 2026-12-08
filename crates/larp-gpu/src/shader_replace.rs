@@ -597,6 +597,12 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether the folder has a file for program `hash` of `stage` that is in
+/// use: one written against the interface of the normal translation.
+pub(crate) fn takes(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -723,6 +729,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     let mut host = HostShader {
         stage: native.stage,
         dxil: Vec::new(),
+        mesh_copy: Vec::new(),
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),

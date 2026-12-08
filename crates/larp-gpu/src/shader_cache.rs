@@ -255,6 +255,24 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// The key of the split and direct forms ([`host_shader_split`],
+/// [`host_shader_direct`]): always this very translator's sources, whatever
+/// [`build`] stands for the normal translations by.
+fn own_build() -> &'static [u8; 32] {
+    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+    BUILD.get_or_init(|| {
+        crate::descriptor::host::probe_view_limit();
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"own forms by sources\0");
+        for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        host_values(&mut hash);
+        *hash.finalize().as_bytes()
+    })
+}
+
 /// Adds the pixel programs of the commands lists stopped at in a device removal
 /// (`host::in_flight`) to the learned list, for the next start; says which are new. Only
 /// on AMD, where the safer form is what helps (0x887A0006 on entering the world).
@@ -373,7 +391,25 @@ fn spot_check(id: &'static str, container: &[u8], kept: &[u8]) {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, "shader.dxil", build(), translate)
+}
+
+/// The translation of a mesh program run as an amplification shader
+/// (`larp_shader::emit::translate_split`), from the cache when there is one:
+/// an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_split(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_split(c).map_err(|e| e.to_string());
+    translation(container, "shader-split.dxil", own_build(), translate)
+}
+
+/// The translation of a program in the direct form
+/// (`larp_shader::emit::translate_direct`), from the cache when there is one:
+/// an entry of its own, beside the program's translation. `split`: as
+/// [`host_shader_split`].
+pub(crate) fn host_shader_direct(container: &[u8], split: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_direct(c, split).map_err(|e| e.to_string());
+    let id = if split { "shader-split-direct.dxil" } else { "shader-direct.dxil" };
+    translation(container, id, own_build(), translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -381,19 +417,20 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, "shader-quad-mask.dxil", build(), translate)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
+    build: &[u8; 32],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
-            build(),
+            build,
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
             &larp_shader::emit::rules_for(container),
@@ -603,6 +640,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    // (last, and only where there is one: the other entries are as they were)
+    if !s.mesh_copy.is_empty() {
+        word(&mut out, s.mesh_copy.len() as u32);
+        out.extend(&s.mesh_copy);
+    }
     out
 }
 
@@ -688,9 +730,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mesh_copy = if r.0.is_empty() { Vec::new() } else { r.list()? };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
+        mesh_copy,
         user_data,
         samplers,
         static_samplers,

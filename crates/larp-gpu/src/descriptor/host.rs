@@ -532,7 +532,10 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // (the heap view's, the loop report's, the split mesh programs' ring's; with programs in
+        // the direct form their constant buffer views too)
+        let direct = !sampler && crate::direct::on();
+        let fixed = if direct { crate::direct::FIXED } else { crate::direct::FIRST_NULL };
         let h = HostHeap {
             heap,
             cpu,
@@ -583,6 +586,11 @@ impl HostHeap {
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
+        if direct {
+            for at in crate::direct::FIRST_NULL..fixed {
+                h.cbv_at(dynamic_base + at, 0, 0);
+            }
+        }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
@@ -591,6 +599,7 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            crate::splitmesh::show(&h, dynamic_base);
         }
         Some(h)
     }
@@ -1132,7 +1141,18 @@ impl HostHeap {
             return None;
         };
         *tried = true;
-        let len = len.min(larp_shader::emit::CONSTANTS_REACH);
+        let mut len = len.min(larp_shader::emit::CONSTANTS_REACH);
+        if crate::direct::on() {
+            // What the direct form's windows reach, and the windows.
+            len = len.min(crate::direct::REACH);
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let step = u64::from(larp_shader::emit::WINDOW_BYTES);
+            for i in 0..len.div_ceil(step) {
+                let room = (len - i * step).min(crate::direct::LISTS).next_multiple_of(256);
+                self.cbv_at(self.dynamic_base + larp_shader::emit::WINDOW_FIRST + i as u32, gpu + i * step, room as u32);
+            }
+        }
         self.raw_at(self.dynamic_base, &buffer, 0, len);
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
@@ -1598,6 +1618,28 @@ impl HostHeap {
         self.keep_shown(index, buffer);
     }
 
+    /// Makes slot `index` (a dynamic one) a constant buffer view of `len`
+    /// bytes (a multiple of 256, at most 64 KiB) at GPU address `gpu`, in a
+    /// buffer another slot or the list keeps; of no bytes, one that reads
+    /// zeros.
+    pub(crate) fn cbv_at(&self, index: u32, gpu: u64, len: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: len };
+        // SAFETY: a slot of our heap, and memory of a live buffer (or none).
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), None, "a constant buffer view");
+    }
+
+    /// The word `index` of a table's list, a slot of this heap, in the
+    /// direct form's terms (`larp_shader::emit::SLOT_LISTS`): with the bytes
+    /// its raw view begins early by. The list that names the slot is live,
+    /// so it shows the same view while the list's word stands.
+    pub(crate) fn direct_slot(&self, index: u32) -> u32 {
+        let held = self.shifts.as_ref().and_then(|s| s.2.held.get(index as usize));
+        let shift = held.map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Relaxed)));
+        index | shift / 4 << larp_shader::emit::SHIFT_AT
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
@@ -1696,6 +1738,23 @@ impl HostHeap {
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
+    }
+
+    /// Lock-free fast path for sampler slots: once a sampler slot has been made
+    /// from the record currently at `handle`, skips acquiring the stripe mutex
+    /// and looking up `view_at`. Falls back to [`HostHeap::mirror`] on miss.
+    #[inline]
+    pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
+        if self.sampler && index < self.count {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if key != 0 && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                    return;
+                }
+            }
+        }
+        let _ = self.mirror(index, handle, true);
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -1960,7 +2019,9 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if !self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -2005,7 +2066,11 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                let res = make(&view, self.cpu(index));
+                if self.sampler {
+                    self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
+                }
+                res
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {

@@ -124,6 +124,47 @@ pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
 }
 
+/// `b<SLOT_LISTS>` in [`ROOT_CBV_SPACE`]: the lists of view slots
+/// ([`SLOT_TABLES`]) of a program in the direct form
+/// ([`super::translate_direct`]), as a constant buffer. A view table's
+/// user-data dword is the byte offset of the table's list there (a multiple
+/// of 16) times 8.
+///
+/// Every place a program in the normal form reads goes through a chain of
+/// raw loads: the list's word, the shift of the view it names
+/// ([`SLOT_SHIFTS`]), the bytes. Each is a trip through the card's memory,
+/// in every lane. Here the word holds the shift, and constants at fixed
+/// offsets are read as constants:
+/// - bytes the card reads in place (constants, a buffer view's bytes):
+///   [`PLACE`] and their offset in units of 16 bytes plus [`PLACE_BIAS`].
+///   Constants are read through the window that holds them, the constant
+///   buffer view at heap slot [`heap_view_slot`] + (bits 11 to 27), from
+///   the row in bits 0 to 10 on; all else through the raw view at
+///   [`heap_view_slot`];
+/// - constants elsewhere: [`PLACE`], and in bits 11 to 27 the slot of a
+///   constant buffer view of theirs, counted from [`heap_view_slot`] and
+///   past the windows; the slot before it is a raw view of them;
+/// - any other view: its slot, its shift over 4 at [`SHIFT_AT`].
+///
+/// A word that names no constants (the null slot, another view) read as
+/// constants falls on one of the null views ahead of the windows.
+pub const SLOT_LISTS: u8 = 252;
+/// See [`SLOT_LISTS`].
+pub const PLACE: u32 = 1 << 31;
+/// See [`SLOT_LISTS`].
+pub const SHIFT_AT: u32 = 28;
+/// The windows of [`SLOT_LISTS`]: a constant buffer view of 64 KiB from
+/// every 32 KiB of the memory the raw view at [`heap_view_slot`] shows, the
+/// first at that slot + [`WINDOW_FIRST`]. Null constant buffer views stand
+/// in the slots ahead of them that nothing else has.
+pub const WINDOW_FIRST: u32 = 1 << 10;
+/// See [`WINDOW_FIRST`].
+pub const WINDOWS: u32 = 15 << 10;
+/// See [`WINDOW_FIRST`].
+pub const WINDOW_BYTES: u32 = 1 << 15;
+/// See [`SLOT_LISTS`].
+pub const PLACE_BIAS: u32 = WINDOW_FIRST * (WINDOW_BYTES / 16);
+
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
 /// two; an entry is four dwords.
 pub const LOOP_REPORT_ENTRIES: u32 = 1 << 16;
@@ -254,6 +295,76 @@ pub(crate) struct Mesh {
     pub topology: u8,
 }
 
+/// A mesh program run as an amplification shader ([`super::translate_split`]).
+///
+/// The card reserves a mesh group's outputs, as declared, while the group
+/// runs: of groups of 128 vertices of ten rows it runs about 65 at a time,
+/// however long each takes. So the program runs in an amplification group,
+/// which reserves next to nothing, writes its vertices and primitives to a
+/// slot of a ring in the card's memory, and starts one mesh group that only
+/// copies them out ([`Shader::finish_split`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Split {
+    /// The first of its three dwords of group memory: the group's place in
+    /// the ring, one past the last vertex written, one past the last
+    /// primitive that is not culled.
+    pub lds: u32,
+    /// The ring's handle and the first byte of the group's slot, from the
+    /// prologue on.
+    pub at: Option<(V, V)>,
+}
+
+/// The ring of [`Split`]: its bytes (a power of two), then room for a slot
+/// that begins at its end, then the counter the groups take their slots by
+/// ([`RING_COUNTER`]). With pixel work of any length behind them the first
+/// groups get about 1,150 slots ahead of the copies (measured on an RTX
+/// 5060): the ring holds more than 2,000 of the largest.
+pub const RING_BYTES: u32 = 64 << 20;
+/// See [`RING_BYTES`].
+pub const RING_COUNTER: u32 = RING_BYTES + (64 << 10);
+/// The bytes of the ring's buffer.
+pub const RING_BUFFER: u64 = RING_BYTES as u64 + (128 << 10);
+
+/// The view-heap slot of the ring ([`RING_BYTES`]): the one after
+/// [`loop_report_slot`], the same in every shader translated under one
+/// limit. The host shows the ring there in every view heap, writable.
+pub fn ring_slot() -> u32 {
+    loop_report_slot() + 1
+}
+
+/// The bytes a mesh group started by an amplification group is given: the
+/// slot, and its vertices (low half) and primitives (high half).
+const PAYLOAD: u32 = 8;
+
+/// Where a group's outputs lie in its slot ([`Split`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Slot {
+    pub vertices: u32,
+    pub primitives: u32,
+    /// Rows of vertex and of primitive outputs.
+    rows: u32,
+    prim_rows: u32,
+}
+
+impl Slot {
+    /// The byte of column 0 of `row` of vertex or primitive 0: a row's
+    /// vertices lie side by side, so the lanes of a wave move whole lines.
+    pub fn row(&self, row: u32, primitive: bool) -> u32 {
+        if primitive {
+            self.indices() + self.primitives * 4 + row * self.primitives * 16
+        } else {
+            row * self.vertices * 16
+        }
+    }
+    /// The byte of primitive 0's dword of indices (ten bits each).
+    pub fn indices(&self) -> u32 {
+        self.rows * self.vertices * 16
+    }
+    pub fn bytes(&self) -> u32 {
+        (self.indices() + self.primitives * (4 + 16 * self.prim_rows)).next_multiple_of(256)
+    }
+}
+
 /// What a geometry shader declares: triangles in, triangle strips out on
 /// stream 0, one instance.
 #[derive(Debug, Clone, Copy)]
@@ -304,6 +415,14 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// With `mesh`: the program runs as an amplification shader.
+    pub split: Option<Split>,
+    /// The direct form ([`SLOT_LISTS`]).
+    pub direct: bool,
+    /// With `direct`: something the form does not hold.
+    pub direct_refused: Option<&'static str>,
+    /// A mesh shader's bytes from the amplification group that started it.
+    payload: u32,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -401,6 +520,10 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            split: None,
+            direct: false,
+            direct_refused: None,
+            payload: 0,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -509,6 +632,12 @@ impl Shader {
             }
             _ => args,
         };
+        self.call_op(block, name, attr, ret, opcode, args)
+    }
+
+    /// [`Shader::op`] without a bound on a buffer offset: for offsets that
+    /// are ours.
+    pub fn call_op(&mut self, block: usize, name: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -613,7 +742,11 @@ impl Shader {
         );
         // (shape 16: a ray-tracing structure)
         let h = self.annotate(block, h, 16, 0);
-        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
+        // (the direct form may bind no raw buffer besides)
+        if !self.direct {
+            self.flags |= flags::RAW_BUFFERS;
+        }
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         self.root_srvs.push((slot, h));
         h
     }
@@ -741,6 +874,23 @@ impl Shader {
         } else {
             index
         };
+        self.heap_handle_at(block, index, sampler, nonuniform, props)
+    }
+
+    /// [`Self::heap_handle`] of a view at an index that lies in the heap
+    /// whatever the program computes.
+    pub fn heap_handle_in(&mut self, block: usize, index: V, nonuniform: bool, props: (u32, u32)) -> V {
+        self.heap_handle_at(block, index, false, nonuniform, props)
+    }
+
+    fn heap_handle_at(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+    ) -> V {
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
         } else {
@@ -787,6 +937,192 @@ impl Shader {
         self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
     }
 
+    /// The ring's handle ([`RING_BYTES`]), made in the entry block: a raw
+    /// buffer, writable, globally coherent.
+    pub fn ring_handle(&mut self) -> V {
+        let block = self.entry;
+        let slot = self.m.i32(ring_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        self.flags |= flags::RESOURCE_HEAP;
+        self.annotate(block, h, 11 | 0x1000 | 0x4000, 0)
+    }
+
+    /// Where a group's outputs lie in its slot; none when an output has no
+    /// row.
+    pub fn slot(&self) -> Option<Slot> {
+        let mesh = self.mesh?;
+        let threads = self.threads?[0];
+        let rows = |els: &[SigElement]| els.iter().try_fold(0, |most, e| e.row.map(|r| (r + 1).max(most)));
+        Some(Slot {
+            // (lane n writes vertex n and primitive n alone)
+            vertices: mesh.max_vertices.min(threads),
+            primitives: mesh.max_primitives.min(threads),
+            rows: rows(&self.outputs)?,
+            prim_rows: rows(&self.prims)?,
+        })
+    }
+
+    /// Stores `values` side by side at byte `at` of the ring.
+    pub fn ring_store(&mut self, block: usize, ring: V, at: V, values: &[V]) {
+        let undef = self.m.undef(self.t.i32);
+        let v: [V; 4] = std::array::from_fn(|i| values.get(i).copied().unwrap_or(undef));
+        let (mask, align) = (self.m.i8((1u8 << values.len()) - 1), self.m.i32(4));
+        let void = self.t.void;
+        let args = [ring, at, undef, v[0], v[1], v[2], v[3], mask, align];
+        self.call_op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    /// The payload's type: two dwords.
+    fn payload_type(&mut self) -> Ty {
+        let i32t = self.t.i32;
+        self.m.named_struct("struct.Payload", vec![i32t, i32t])
+    }
+
+    /// The finished containers of a mesh program run as an amplification
+    /// shader: that one, and the mesh shader that copies its outputs out of
+    /// the ring.
+    pub fn finish_split(mut self) -> (Vec<u8>, Vec<u8>) {
+        let copy = self.copy_mesh();
+        let split = self.split.expect("split");
+        let (_, base) = split.at.expect("prologue");
+        // Every lane ends in one block, where the group meets: its stores
+        // are done before the mesh group starts.
+        let exit = self.m.new_block();
+        for b in 0..exit {
+            if matches!(self.m.term(b), Some(super::bitcode::Term::Ret)) {
+                self.m.terminate(b, super::bitcode::Term::Br(exit));
+            }
+        }
+        let (void, i32t) = (self.t.void, self.t.i32);
+        // (the group meets, its stores to buffers and to group memory seen by all)
+        let mode = self.m.i32(11);
+        self.op(exit, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let lds = self.lds();
+        let [nv, np] = [1, 2].map(|k| {
+            let k = self.m.i32(split.lds + k);
+            let p = self.m.element(exit, lds, k);
+            self.m.load(exit, p)
+        });
+        use super::bitcode::{Bin, pred};
+        let (z, one, k16) = (self.m.i32(0), self.m.i32(1), self.m.i32(16));
+        let high = self.m.bin(exit, Bin::Shl, np, k16);
+        let counts = self.m.bin(exit, Bin::Or, nv, high);
+        let ty = self.payload_type();
+        let payload = self.m.global("payload", ty, 3);
+        for (k, v) in [base, counts].into_iter().enumerate() {
+            let p = self.m.field(exit, payload, k as u32);
+            self.m.store(exit, p, v);
+        }
+        // (no mesh group when nothing is drawn)
+        let some_v = self.m.cmp(exit, pred::NE, nv, z);
+        let some_p = self.m.cmp(exit, pred::NE, np, z);
+        let some = self.m.bin(exit, Bin::And, some_v, some_p);
+        let x = self.m.select(exit, some, one, z);
+        self.call_op(exit, "dispatchMesh.struct.Payload", Attr::NoUnwind, void, 173, &[x, one, one, payload]);
+        self.m.terminate(exit, super::bitcode::Term::Ret);
+        let _ = i32t;
+        self.outputs.clear();
+        self.prims.clear();
+        (self.finish(), copy)
+    }
+
+    /// The mesh shader that copies a group's outputs out of the ring
+    /// ([`Split`]), with this program's output signature.
+    fn copy_mesh(&self) -> Vec<u8> {
+        use super::bitcode::{Bin, Cast, Term, pred};
+        let slot = self.slot().expect("a split program");
+        let mut s = Shader::new(false);
+        s.outputs = self.outputs.clone();
+        s.prims = self.prims.clone();
+        s.mesh = self.mesh.map(|m| Mesh { max_vertices: slot.vertices, max_primitives: slot.primitives, ..m });
+        s.threads = Some([slot.vertices.max(slot.primitives), 1, 1]);
+        s.payload = PAYLOAD;
+        let b = s.entry;
+        let (void, i32t, f32t) = (s.t.void, s.t.i32, s.t.f32);
+        let lane = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let ty = s.payload_type();
+        let ptr = s.m.ptr(ty);
+        let payload = s.op(b, "getMeshPayload.struct.Payload", Attr::ReadOnly, ptr, 170, &[]);
+        let [base, counts] = [0, 1].map(|k| {
+            let p = s.m.field(b, payload, k);
+            s.m.load(b, p)
+        });
+        let (z, low, k16) = (s.m.i32(0), s.m.i32(0xffff), s.m.i32(16));
+        let nv = s.m.bin(b, Bin::And, counts, low);
+        let np = s.m.bin(b, Bin::LShr, counts, k16);
+        s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[nv, np]);
+        let ring = s.ring_handle();
+        let undef = s.m.undef(i32t);
+        let ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        // The dwords [first, end) of a row, at byte `at` of the slot's lane 0.
+        let load = |s: &mut Shader, b: usize, at: u32, stride: u32, first: u32, end: u32| -> Vec<V> {
+            let k = s.m.i32(stride);
+            let x = s.m.bin(b, Bin::Mul, lane, k);
+            let x = s.m.bin(b, Bin::Add, x, base);
+            let at = s.m.i32(at + first * 4);
+            let x = s.m.bin(b, Bin::Add, x, at);
+            let (mask, align) = (s.m.i8((1u8 << (end - first)) - 1), s.m.i32(4));
+            let r = s.call_op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[ring, x, undef, mask, align]);
+            (0..end - first).map(|c| s.m.extract(b, r, c)).collect()
+        };
+        let copy = |s: &mut Shader, b: usize, primitive: bool| {
+            let els = if primitive { s.prims.clone() } else { s.outputs.clone() };
+            let last = els.iter().filter_map(|e| e.row).max();
+            for row in 0..last.map_or(0, |r| r + 1) {
+                // the columns of the row anything wrote
+                let used = els.iter().filter(|e| e.row == Some(row)).fold(0u32, |m, e| m | u32::from(e.usage) << e.col);
+                if used == 0 {
+                    continue;
+                }
+                let (first, end) = (used.trailing_zeros(), 32 - used.leading_zeros());
+                let v = load(s, b, slot.row(row, primitive), 16, first, end);
+                for (id, e) in els.iter().enumerate().filter(|(_, e)| e.row == Some(row)) {
+                    for c in (0..e.cols).filter(|c| e.usage >> c & 1 != 0) {
+                        let mut x = v[(u32::from(e.col + c) - first) as usize];
+                        let float = e.comp == 9;
+                        if float {
+                            x = s.m.cast(b, Cast::Bitcast, x, f32t);
+                        }
+                        let (name, opcode) = if primitive { ("storePrimitiveOutput", 172) } else { ("storeVertexOutput", 171) };
+                        let args = [s.m.i32(id as u32), z, s.m.i8(c), x, lane];
+                        let name = format!("{name}{}", if float { ".f32" } else { ".i32" });
+                        s.op(b, &name, Attr::NoUnwind, void, opcode, &args);
+                    }
+                }
+            }
+        };
+        let (vertex, then) = (s.m.new_block(), s.m.new_block());
+        let some = s.m.cmp(b, pred::IULT, lane, nv);
+        s.m.terminate(b, Term::CondBr(some, vertex, then));
+        copy(&mut s, vertex, false);
+        s.m.terminate(vertex, Term::Br(then));
+        let (primitive, end) = (s.m.new_block(), s.m.new_block());
+        let some = s.m.cmp(then, pred::IULT, lane, np);
+        s.m.terminate(then, Term::CondBr(some, primitive, end));
+        let x = load(&mut s, primitive, slot.indices(), 4, 0, 1)[0];
+        // A primitive that names a vertex past those written is culled (no area).
+        let mut culled = s.m.bool(false);
+        let ten = s.m.i32(1023);
+        let corners = [0u32, 10, 20].map(|shift| {
+            let shift = s.m.i32(shift);
+            let i = s.m.bin(primitive, Bin::LShr, x, shift);
+            let i = s.m.bin(primitive, Bin::And, i, ten);
+            let past = s.m.cmp(primitive, pred::IUGE, i, nv);
+            culled = s.m.bin(primitive, Bin::Or, culled, past);
+            i
+        });
+        let mut args = vec![lane];
+        for i in corners {
+            args.push(s.m.select(primitive, culled, z, i));
+        }
+        s.op(primitive, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        copy(&mut s, primitive, true);
+        s.m.terminate(primitive, Term::Br(end));
+        s.m.terminate(end, Term::Ret);
+        s.finish()
+    }
+
     /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
     /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
     /// read from input element `position` (`SV_Position`, the pixel's
@@ -820,7 +1156,8 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let direct = if self.direct { super::bitcode::opt::CBUFFERS } else { 0 };
+        let passes = super::shader_opt() & super::bitcode::opt::MODULE | direct;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -1021,6 +1358,10 @@ impl Shader {
             self.m.named_md("dx.resources", vec![r]);
         }
 
+        let amplification = self.split.is_some();
+        if amplification {
+            self.mesh = None;
+        }
         let graphics = self.threads.is_none() || self.mesh.is_some();
         if graphics {
             // shortcut: every output is declared to depend on every input; the
@@ -1100,12 +1441,18 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        self.payload,
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];
                     node.extend(state);
                     props.push(self.m.md_node(node));
+                }
+                // Amplification state (tag 10): threads, payload bytes.
+                None if amplification => {
+                    props.push(i32c(&mut self, 10));
+                    let bytes = Some(i32c(&mut self, PAYLOAD));
+                    props.push(self.m.md_node(vec![Some(t), bytes]));
                 }
                 None => {
                     props.push(i32c(&mut self, 4));
@@ -1134,8 +1481,9 @@ impl Shader {
         let version = self.m.md_node(vec![Some(one), Some(six)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
-        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
+        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh, 14 amplification.
         let (name, kind) = match (self.threads, self.pixel) {
+            _ if amplification => ("as", 14u32),
             _ if self.mesh.is_some() => ("ms", 13u32),
             _ if self.geometry.is_some() => ("gs", 2),
             (Some(_), _) => ("cs", 5u32),
@@ -1215,6 +1563,7 @@ impl Shader {
             outputs: &self.outputs,
             prims: &self.prims,
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            payload: if amplification { PAYLOAD } else { self.payload },
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
