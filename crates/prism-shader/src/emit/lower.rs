@@ -2428,6 +2428,32 @@ thread_local! {
     static SPLIT_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_direct`].
     static DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_lean`].
+    static LEAN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// See [`with_mesh_counts`]: asked for, and whether the last mesh program took them.
+    static MESH_COUNTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TOOK_COUNTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with mesh programs declaring the counts they request
+/// ([`mesh_counts_exact`], and also programs with no barrier behind the
+/// request, which get one), and whether the program could
+/// ([`super::translate_counts`]). Every other translation is as before.
+pub(super) fn with_mesh_counts<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let was = MESH_COUNTS.replace(true);
+    TOOK_COUNTS.set(false);
+    let r = f();
+    MESH_COUNTS.set(was);
+    (r, TOOK_COUNTS.get())
+}
+
+/// Runs `f` with programs lowered in the lean form `bits` ([`super::LEAN_MIN_MAX`] and the
+/// others). Every other translation is as before.
+pub(super) fn with_lean<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+    let was = LEAN.replace(bits);
+    let r = f();
+    LEAN.set(was);
+    r
 }
 
 /// Runs `f` with programs lowered in the direct form
@@ -2787,6 +2813,7 @@ impl<'a> Lower<'a> {
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.direct = DIRECT.get();
+        s.lean = LEAN.get();
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -3057,7 +3084,7 @@ impl<'a> Lower<'a> {
             }
             // `PRISM_MESH_COUNTS=exact`: the first block after the request that every thread
             // passes once, with a barrier ahead of every export the request does not dominate.
-            if mesh_counts_exact()
+            if (mesh_counts_exact() || MESH_COUNTS.get())
                 && !SPLIT_MESH.get()
                 && let [a] = alloc[..]
                 && s.lds_dwords + 2 <= MESH_GROUP_DWORDS
@@ -3079,7 +3106,11 @@ impl<'a> Lower<'a> {
                     .copied()
                     .filter(|&b| index[b] > index[a] && !alloc_region.contains(&b))
                     .filter(|&b| all.get(b).copied().unwrap_or(false) && once.get(b).copied().unwrap_or(false))
-                    .find_map(|c| first(c, "s_barrier").map(|at| (c, at)));
+                    .find_map(|c| match first(c, "s_barrier") {
+                        Some(at) => Some((c, Some(at))),
+                        // (a group of one wave needs none: ours goes ahead of the block)
+                        None => MESH_COUNTS.get().then_some((c, None)),
+                    });
                 let fits = site.is_some_and(|(c, at)| {
                     (0..p.blocks.len()).all(|b| {
                         p.blocks[b].insts.iter().enumerate().all(|(k, i)| {
@@ -3087,7 +3118,7 @@ impl<'a> Lower<'a> {
                                 || if alloc_region.contains(&b) {
                                     b != a || k > request
                                 } else {
-                                    dominates(c, b) && (b != c || k > at)
+                                    dominates(c, b) && (b != c || at.is_none_or(|at| k > at))
                                 }
                         })
                     })
@@ -3095,6 +3126,7 @@ impl<'a> Lower<'a> {
                 if let (true, Some((c, _))) = (fits, site) {
                     mesh_counts = Some((c, s.lds_dwords));
                     s.lds_dwords += 2;
+                    TOOK_COUNTS.set(true);
                 }
             }
             if mesh_counts.is_none() {
@@ -3936,6 +3968,10 @@ impl<'a> Lower<'a> {
                 if !left {
                     self.lds_meeting();
                 }
+            }
+            // (the output counts in a block without a barrier of the title's: ahead of it all)
+            if matches!(self.mesh_counts, Some((at, _)) if at == b) && p.blocks[b].insts.iter().all(|i| i.name() != "s_barrier") {
+                self.mesh_counts_met();
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
@@ -5128,6 +5164,9 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if self.s.lean & super::LEAN_MIN_MAX != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5381,6 +5420,23 @@ impl<'a> Lower<'a> {
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
+    }
+
+    /// The lean form: `r` (a reciprocal, a logarithm) with 2^96 of its sign for an infinity, so
+    /// that a plain product of it with 0 is the 0 the console's rule gives
+    /// (`bitcode::opt::PRODUCTS`). A NaN stays one.
+    fn finite(&mut self, r: V) -> V {
+        if self.s.lean & super::LEAN_PRODUCTS == 0 {
+            return r;
+        }
+        let c = self.cur;
+        let size = self.unary(6, r);
+        let infinity = self.s.m.f32(f32::INFINITY.to_bits());
+        let is = self.s.m.cmp(c, pred::OEQ, size, infinity);
+        let (bits, keep) = (self.as_int(r), self.s.m.i32(0xefff_ffff));
+        let large = self.s.m.bin(c, Bin::And, bits, keep);
+        let large = self.as_float(large);
+        self.s.m.select(c, is, large, r)
     }
 
     // ---- lane booleans ----
@@ -6511,6 +6567,13 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.element(c, lds, flag);
         self.s.m.store(c, flag, z);
         Ok(())
+    }
+
+    /// A group barrier, then [`Lower::mesh_counts_now`].
+    fn mesh_counts_met(&mut self) {
+        let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.mesh_counts_now();
     }
 
     /// `PRISM_MESH_COUNTS=exact`, after the group barrier past the request: the requested
@@ -7776,9 +7839,7 @@ impl<'a> Lower<'a> {
         if counts_here && r.is_ok() {
             // a group barrier of its own, whatever became of the title's (left out, fences
             // only, or waves ordered by other means): the request in shared memory is seen
-            let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-            self.mesh_counts_now();
+            self.mesh_counts_met();
         }
         match r {
             Ok(()) => Ok(()),
@@ -8591,7 +8652,10 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
+            if self.s.lean & super::LEAN_READS != 0 {
+                raw = self.joined_dwords(h, addr, shift, count).into_iter().map(|x| (x, zero)).collect();
+            }
+            for k in raw.len() as u32..count {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
@@ -8635,6 +8699,12 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            if self.s.lean & super::LEAN_READS != 0 {
+                for (k, x) in self.joined_dwords(h, addr, shift, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -10326,6 +10396,30 @@ impl<'a> Lower<'a> {
         self.as_int(f)
     }
 
+    /// `count` dwords from byte `addr` on of raw view `h` that begins `shift` bytes early, as
+    /// one console load names them: four to a host load, not one.
+    fn joined_dwords(&mut self, h: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::new();
+        for first in (0..count).step_by(4) {
+            let n = (count - first).min(4);
+            let off = self.s.m.i32(4 * first);
+            let mut a = self.s.m.bin(c, Bin::Add, addr, off);
+            if let Some(shift) = shift {
+                a = self.shifted(a, shift);
+            }
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let ret = self.s.t.res_ret;
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, a, u, mask, align]);
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                out.push(self.as_int(x));
+            }
+        }
+        out
+    }
+
     /// The byte offset `off` through a raw view that begins `shift` bytes
     /// early, in the current block: `off + shift`, or `off` itself where the
     /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
@@ -10333,6 +10427,14 @@ impl<'a> Lower<'a> {
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
+        if self.s.lean & super::LEAN_READS != 0 {
+            // Past every buffer before the shift, so still past it after: one bound does for
+            // both (`Shader::op` adds no second).
+            let most = self.s.m.i32(super::shader::SHIFTED_MOST);
+            let i32t = self.s.t.i32;
+            let off = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, most]);
+            return self.s.m.bin(c, Bin::Add, off, shift);
+        }
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
@@ -11198,6 +11300,7 @@ impl<'a> Lower<'a> {
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.finite(r);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -11220,6 +11323,10 @@ impl<'a> Lower<'a> {
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    23 | 25 => {
+                        let r = self.unary(op, a);
+                        self.finite(r)
+                    }
                     _ => self.unary(op, a),
                 };
                 float(self, r)

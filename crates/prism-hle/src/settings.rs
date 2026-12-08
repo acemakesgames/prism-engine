@@ -526,6 +526,7 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    tuner::auto();
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

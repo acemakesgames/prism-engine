@@ -930,7 +930,11 @@ mod tests {
         let (Some(dir), Some(out)) = (std::env::var_os("PRISM_LIST_BENCH_DIR"), std::env::var_os("PRISM_DUMP_OUT")) else { return };
         let (dir, out) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(out));
         std::fs::create_dir_all(&out).unwrap();
-        set_host_amd(true);
+        // PRISM_DUMP_HOST=other: as on an NVIDIA host; PRISM_DUMP_DIRECT=1: the direct form.
+        let amd = std::env::var("PRISM_DUMP_HOST").as_deref() != Ok("other");
+        let direct = std::env::var_os("PRISM_DUMP_DIRECT").is_some();
+        let lean = std::env::var("PRISM_DUMP_LEAN").ok().and_then(|b| b.parse().ok()).unwrap_or(0);
+        set_host_amd(amd);
         set_host_rdna2(false);
         // PRISM_DUMP_WAVE=32 translates as with `wave_lanes = 32` (the RX 9000 workaround).
         let wave = std::env::var("PRISM_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(64);
@@ -945,7 +949,7 @@ mod tests {
             if wanted != "all" && !all_compute && !wanted.split(',').any(|w| w.trim() == short.as_str()) {
                 continue;
             }
-            match translate(container) {
+            match if lean != 0 || direct { prism_shader::emit::translate_lean(container, false, direct, lean) } else { translate(container) } {
                 Ok(t) => {
                     let stage = format!("{:?}", t.stage).to_ascii_lowercase();
                     if all_compute && !stage.contains("compute") && !stage.contains("cs") {

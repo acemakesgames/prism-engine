@@ -144,6 +144,22 @@ pub(crate) fn dlss_preset(own: u32) -> u32 {
     }
 }
 
+static PRESENT_WHOLE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the picture is presented at its own size on a smaller screen.
+pub fn set_present_whole(on: bool) {
+    PRESENT_WHOLE.store(on, Relaxed);
+}
+
+pub(crate) fn present_whole() -> bool {
+    PRESENT_WHOLE.load(Relaxed)
+}
+
+/// Frames run in this variant of the forms (`PRISM_FORMS`).
+pub fn set_form(variant: usize) {
+    crate::forms::hold(variant);
+}
+
 /// Sums the card's time by what ran, into the log and the file at `path`
 /// every five seconds, until told `None`.
 pub fn card_times(path: Option<std::path::PathBuf>) {

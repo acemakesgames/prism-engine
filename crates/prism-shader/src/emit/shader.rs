@@ -20,6 +20,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// The most a byte offset is before a raw view's shift, or the place of its bytes in the view
+/// of the graphics heap (below 256 MiB), is added, in the lean form: past every buffer, and the
+/// sum stays below the 2 GiB `Shader::op` keeps to.
+pub const SHIFTED_MOST: u32 = 0x6fff_ffc0;
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -419,6 +423,8 @@ pub(crate) struct Shader {
     pub split: Option<Split>,
     /// The direct form ([`SLOT_LISTS`]).
     pub direct: bool,
+    /// The parts of the lean form ([`super::LEAN_MIN_MAX`] and the others).
+    pub lean: u32,
     /// With `direct`: something the form does not hold.
     pub direct_refused: Option<&'static str>,
     /// A mesh shader's bytes from the amplification group that started it.
@@ -522,6 +528,7 @@ impl Shader {
             mesh: None,
             split: None,
             direct: false,
+            lean: 0,
             direct_refused: None,
             payload: 0,
             geometry: None,
@@ -619,7 +626,7 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                if args.len() > at && self.m.type_of(args[at]) == i32t && !self.bounded_before(args[at]) {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     let mut all = args.to_vec();
@@ -633,6 +640,12 @@ impl Shader {
             _ => args,
         };
         self.call_op(block, name, attr, ret, opcode, args)
+    }
+
+    /// The lean form: whether `at` is an offset bounded before its view's shift was added
+    /// (`lower.rs` `shifted`).
+    fn bounded_before(&self, at: V) -> bool {
+        self.lean & super::LEAN_READS != 0 && self.m.sum_of_bounded(at, SHIFTED_MOST)
     }
 
     /// [`Shader::op`] without a bound on a buffer offset: for offsets that
@@ -1157,7 +1170,12 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let direct = if self.direct { super::bitcode::opt::CBUFFERS } else { 0 };
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE | direct;
+        let products = match self.lean & super::LEAN_PRODUCTS {
+            0 => 0,
+            _ if self.mesh.is_some() || self.lean & super::LEAN_SAMPLED != 0 => super::bitcode::opt::PRODUCTS | super::bitcode::opt::PRODUCTS_SAMPLED,
+            _ => super::bitcode::opt::PRODUCTS,
+        };
+        let passes = super::shader_opt() & super::bitcode::opt::MODULE | direct | products;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

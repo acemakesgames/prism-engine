@@ -70,6 +70,14 @@ pub const FIRST: u32 = 32;
 /// the lists of view slots may be one (`emit::shader::SLOT_LISTS`). Of the
 /// direct form alone, so that every other translation stays as it was.
 pub const CBUFFERS: u32 = 128;
+/// The console's `0 x anything = 0` products (a product, compares of its
+/// factors with 0 and a select of 0) become plain ones where one factor is
+/// never an infinity or a NaN while the other may be 0 ([`Module::products`]).
+/// Of the lean form alone.
+pub const PRODUCTS: u32 = 256;
+/// With [`PRODUCTS`]: what textures hold is finite too (geometry's: wind,
+/// heights), not only what buffers do.
+pub const PRODUCTS_SAMPLED: u32 = 512;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -172,6 +180,129 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
     v
 }
 
+/// What a float may be, as a set ([`PRODUCTS`]).
+mod may {
+    /// An infinity above or below, a NaN, a zero, a value below zero.
+    pub const MORE: u8 = 1;
+    pub const LESS: u8 = 2;
+    pub const NAN: u8 = 4;
+    pub const ZERO: u8 = 8;
+    pub const BELOW: u8 = 16;
+    pub const WILD: u8 = MORE | LESS | NAN;
+    pub const FINITE: u8 = ZERO | BELOW;
+    pub const ALL: u8 = WILD | FINITE;
+    const INF: u8 = MORE | LESS;
+
+    /// Of a constant.
+    pub fn of(x: f32) -> u8 {
+        match x {
+            _ if x.is_nan() => NAN,
+            f32::INFINITY => MORE,
+            f32::NEG_INFINITY => LESS | BELOW,
+            _ if x == 0.0 || x.is_subnormal() => ZERO,
+            _ if x < 0.0 => BELOW,
+            _ => 0,
+        }
+    }
+
+    pub fn negated(a: u8) -> u8 {
+        let up = if a & LESS != 0 { MORE } else { 0 };
+        let down = if a & MORE != 0 { LESS } else { 0 };
+        up | down | a & (NAN | ZERO) | BELOW
+    }
+
+    /// `rule`: 0 times anything is 0.
+    pub fn product(a: u8, b: u8, rule: bool) -> u8 {
+        let below = (a | b) & BELOW;
+        let mut r = (a | b) & NAN | below | ZERO;
+        if (a | b) & INF != 0 {
+            r |= if below != 0 { INF } else { MORE };
+        }
+        if !rule && (a & INF != 0 && b & ZERO != 0 || b & INF != 0 && a & ZERO != 0) {
+            r |= NAN;
+        }
+        r
+    }
+
+    pub fn square(a: u8) -> u8 {
+        a & NAN | ZERO | if a & INF != 0 { MORE } else { 0 }
+    }
+
+    pub fn sum(a: u8, b: u8) -> u8 {
+        let mut r = (a | b) & (WILD | BELOW);
+        if a & MORE != 0 && b & LESS != 0 || a & LESS != 0 && b & MORE != 0 {
+            r |= NAN;
+        }
+        // Of two not below zero, one above it: above it.
+        if (a | b) & BELOW != 0 || a & b & ZERO != 0 { r | ZERO } else { r }
+    }
+
+    pub fn quotient(a: u8, b: u8) -> u8 {
+        let mut r = (a | b) & (NAN | BELOW);
+        if a & ZERO != 0 || b & INF != 0 {
+            r |= ZERO;
+        }
+        if b & ZERO != 0 {
+            // (A -0 counts as a 0 that is not below zero here too: 1 / -0 taken for above it
+            // matters to a root or logarithm of it alone, which is then a NaN on the console
+            // as well.)
+            r |= INF | if a & ZERO != 0 { NAN } else { 0 };
+        }
+        if a & INF != 0 {
+            r |= INF | if b & INF != 0 { NAN } else { 0 };
+        }
+        r
+    }
+
+    /// The host's maximum: the other one where one is a NaN.
+    pub fn larger(a: u8, b: u8) -> u8 {
+        let mut r = (a | b) & (MORE | ZERO) | a & b & (LESS | NAN | BELOW);
+        // With a NaN, the other alone.
+        if a & NAN != 0 {
+            r |= b & ALL & !NAN;
+        }
+        if b & NAN != 0 {
+            r |= a & ALL & !NAN;
+        }
+        // One is always above zero: so is the larger.
+        let above = |x: u8| x & (ZERO | BELOW | NAN) == 0;
+        if above(a) || above(b) { r & !(ZERO | BELOW) } else { r }
+    }
+
+    /// The host's minimum.
+    pub fn smaller(a: u8, b: u8) -> u8 {
+        let mut r = (a | b) & (LESS | ZERO | BELOW) | a & b & (MORE | NAN);
+        if a & NAN != 0 {
+            r |= b & !NAN;
+        }
+        if b & NAN != 0 {
+            r |= a & !NAN;
+        }
+        r
+    }
+
+    /// `dx.op.unary.f32`.
+    pub fn unary(code: u32, a: u8) -> u8 {
+        let lost = if a & WILD != 0 { NAN } else { 0 };
+        let negative = if a & (BELOW | NAN) != 0 { NAN } else { 0 };
+        match code {
+            // FAbs, Saturate, Cos and Sin, Exp, Frc, Log.
+            6 => a & (NAN | ZERO) | if a & INF != 0 { MORE } else { 0 },
+            7 => ZERO,
+            12 | 13 => FINITE | lost,
+            21 => a & (MORE | NAN) | ZERO,
+            22 => ZERO | lost,
+            23 => FINITE | a & MORE | negative | if a & ZERO != 0 { LESS } else { 0 },
+            // Sqrt, Rsqrt (of -0, which is not below zero, the infinity below).
+            24 => a & (MORE | ZERO) | negative,
+            25 => negative | if a & ZERO != 0 { INF } else { 0 } | if a & MORE != 0 { ZERO } else { 0 },
+            // Rounding.
+            26..=29 => a | ZERO,
+            _ => ALL,
+        }
+    }
+}
+
 /// Replaces every value `op` reads by `f` of it.
 fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
@@ -246,6 +377,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & PRODUCTS != 0 {
+            self.products(passes & PRODUCTS_SAMPLED != 0);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -618,6 +752,180 @@ impl Module {
                     _ => None,
                 }
             }
+            _ => None,
+        }
+    }
+
+    /// Whether `at` is a sum whose first term a call bounds by `most` (its last operand).
+    pub(crate) fn sum_of_bounded(&self, at: V, most: u32) -> bool {
+        let V::Inst(i) = at else { return false };
+        let Op::Bin(Bin::Add, V::Inst(b), _) = self.insts[i as usize].op else { return false };
+        let Op::Call(_, args) = &self.insts[b as usize].op else { return false };
+        matches!(args.last(), Some(V::Const(c)) if matches!(self.consts[*c as usize].1, Const::Int(x) if x as u32 == most))
+    }
+
+    /// [`PRODUCTS`]. What a float may be is worked out over the whole program
+    /// ([`may`]), from: what buffers and inputs hold is finite, with `sampled`
+    /// also what textures do, and sums and products of finite values stay so.
+    /// Such a product differs from the console's in the sign of a 0 alone.
+    fn products(&mut self, sampled: bool) {
+        let zero = |m: &Module, v: V| matches!(v, V::Const(c) if matches!(m.consts[c as usize].1, Const::Float(b) if b << 1 == 0));
+        // (the select, the product, its factors, what tests each for 0)
+        let mut found = Vec::new();
+        for &i in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Select(c, t, V::Inst(p)) = self.insts[i as usize].op else { continue };
+            let Op::Bin(Bin::Mul, a, b) = self.insts[p as usize].op else { continue };
+            if !zero(self, t) || !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) {
+                continue;
+            }
+            let tested = |v: V| {
+                let V::Inst(c) = v else { return None };
+                match self.insts[c as usize].op {
+                    Op::Cmp(pred::OEQ, x, z) if (x == a || x == b) && zero(self, z) => Some(x),
+                    _ => None,
+                }
+            };
+            let (x, y) = match c {
+                V::Inst(n) => match self.insts[n as usize].op {
+                    Op::Bin(Bin::Or, x, y) => (x, y),
+                    _ => (c, c),
+                },
+                _ => continue,
+            };
+            let (Some(of_x), Some(of_y)) = (tested(x), tested(y)) else { continue };
+            let test = |v: V| if of_x == v { Some(x) } else { Some(y).filter(|_| of_y == v) };
+            found.push((i, p, a, b, test(a), test(b)));
+        }
+        if found.is_empty() {
+            return;
+        }
+        let ruled: HashMap<u32, (V, V)> = found.iter().map(|&(i, _, a, b, ..)| (i, (a, b))).collect();
+        let mut may = vec![0u8; self.insts.len()];
+        let order: Vec<u32> = self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)).copied().collect();
+        // The sets only grow: this ends.
+        loop {
+            let mut changed = false;
+            for &i in &order {
+                let now = may[i as usize] | self.may_be(i, &may, &ruled, sampled);
+                changed |= now != may[i as usize];
+                may[i as usize] = now;
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (i, p, a, b, test_a, test_b) in found {
+            // A square is never 0 times something else.
+            let square = a == b;
+            let (a, b) = (self.may_of(a, &may), self.may_of(b, &may));
+            let a_zero = !square && b & may::WILD != 0 && a & may::ZERO != 0;
+            let b_zero = !square && a & may::WILD != 0 && b & may::ZERO != 0;
+            let test = match (a_zero, b_zero) {
+                (false, false) => {
+                    self.insts[i as usize].op = self.insts[p as usize].op.clone();
+                    continue;
+                }
+                (true, true) => continue,
+                (true, false) => test_a,
+                (false, true) => test_b,
+            };
+            // Only this factor's 0 meets something that is not finite.
+            if let (Some(test), Op::Select(c, ..)) = (test, &mut self.insts[i as usize].op) {
+                *c = test;
+            }
+        }
+    }
+
+    /// What `v` may be ([`may`]).
+    fn may_of(&self, v: V, known: &[u8]) -> u8 {
+        match v {
+            V::Inst(i) => known[i as usize],
+            V::Const(c) => match self.consts[c as usize].1 {
+                Const::Float(b) => may::of(f32::from_bits(b)),
+                Const::Int(b) => may::of(f32::from_bits(b as u32)),
+                _ => may::FINITE,
+            },
+            _ => may::FINITE,
+        }
+    }
+
+    /// What instruction `i` may be, by what its operands may be so far. An
+    /// integer stands for the float its bits are.
+    fn may_be(&self, i: u32, known: &[u8], ruled: &HashMap<u32, (V, V)>, sampled: bool) -> u8 {
+        use may::*;
+        let of = |v: V| self.may_of(v, known);
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        if let Some(&(a, b)) = ruled.get(&i) {
+            return if a == b { square(of(a)) } else { product(of(a), of(b), true) };
+        }
+        match &inst.op {
+            Op::Bin(Bin::Add, a, b) if float => sum(of(*a), of(*b)),
+            Op::Bin(Bin::Sub, a, b) if float => match *a {
+                V::Const(c) if matches!(self.consts[c as usize].1, Const::Float(0x8000_0000)) => negated(of(*b)),
+                _ => sum(of(*a), negated(of(*b))),
+            },
+            Op::Bin(Bin::Mul, a, b) if float && a == b => square(of(*a)),
+            Op::Bin(Bin::Mul, a, b) if float => product(of(*a), of(*b), false),
+            Op::Bin(Bin::SDiv, a, b) if float => quotient(of(*a), of(*b)),
+            // A sign cleared, set or turned, a half masked: of a float's bits.
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) if !float => of(*a) & WILD | of(*b) & WILD | FINITE,
+            Op::Cast(Cast::Bitcast, v) => of(*v),
+            Op::Cast(Cast::UiToFp, _) => ZERO,
+            Op::Select(c, t, f) => {
+                // `lower.rs` `finite`: what an infinity is replaced by.
+                let tamed = || {
+                    let V::Inst(c) = *c else { return false };
+                    let Op::Cmp(pred::OEQ, V::Inst(size), V::Const(inf)) = self.insts[c as usize].op else { return false };
+                    let Op::Call(g, args) = &self.insts[size as usize].op else { return false };
+                    matches!(self.consts[inf as usize].1, Const::Float(0x7f80_0000))
+                        && self.funcs[*g as usize].name == "dx.op.unary.f32"
+                        && self.code(args) == Some(6)
+                        && args.get(1) == Some(f)
+                };
+                if tamed() { of(*f) & !(MORE | LESS) } else { of(*t) | of(*f) }
+            }
+            Op::Phi(from) => from.iter().fold(0, |all, &(v, _)| all | of(v)),
+            Op::Extract(from, _) => {
+                let V::Inst(call) = *from else { return FINITE };
+                let Op::Call(g, _) = &self.insts[call as usize].op else { return FINITE };
+                let name = self.funcs[*g as usize].name.as_str();
+                let texture = name.starts_with("dx.op.sample") || name.starts_with("dx.op.texture");
+                if texture && !sampled { ALL } else { FINITE }
+            }
+            Op::Call(g, args) => {
+                let name = self.funcs[*g as usize].name.as_str();
+                let arg = |n: usize| args.get(n).map_or(ALL, |&v| of(v));
+                match (name, self.code(args).unwrap_or(0)) {
+                    // (FMad)
+                    ("dx.op.tertiary.f32", 46) => {
+                        let ab = if args.get(1) == args.get(2) { square(arg(1)) } else { product(arg(1), arg(2), false) };
+                        sum(ab, arg(3))
+                    }
+                    ("dx.op.binary.f32", 35) => larger(arg(1), arg(2)),
+                    ("dx.op.binary.f32", 36) => smaller(arg(1), arg(2)),
+                    ("dx.op.unary.f32", code) => unary(code, arg(1)),
+                    // A lane's value for another's.
+                    _ if name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad") => {
+                        args.iter().skip(1).fold(FINITE, |all, &v| all | of(v))
+                    }
+                    _ if float && name.starts_with("dx.op.") && args.len() > 1 && name.contains("nary") => ALL,
+                    _ => FINITE,
+                }
+            }
+            // The group's shared memory: what the program left there.
+            Op::Load(_) | Op::AtomicRmw(..) if !sampled => ALL,
+            _ => FINITE,
+        }
+    }
+
+    /// The operation code a `dx.op` call is made with.
+    fn code(&self, args: &[V]) -> Option<u32> {
+        match *args.first()? {
+            V::Const(c) => match self.consts[c as usize].1 {
+                Const::Int(x) => Some(x as u32),
+                _ => None,
+            },
             _ => None,
         }
     }

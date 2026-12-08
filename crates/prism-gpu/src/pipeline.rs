@@ -153,10 +153,16 @@ impl Shader {
             &self.translated[variant],
             || {
                 let zone = prism_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let crate::forms::Form { split, direct } = crate::forms::of(variant, &self.hash, self.stage);
+                let crate::forms::Form { split, direct, counts, lean } = crate::forms::of(variant, &self.hash, self.stage);
                 let mut done = Err(String::new());
-                for form in [Form::Own { split, direct }, Form::Own { split, direct: false }, Form::Normal] {
-                    if matches!(form, Form::Own { split: false, direct: false }) {
+                for form in [
+                    Form::Lean { split, direct, bits: lean },
+                    Form::Counts { direct },
+                    Form::Own { split, direct },
+                    Form::Own { split, direct: false },
+                    Form::Normal,
+                ] {
+                    if matches!(form, Form::Own { split: false, direct: false }) || matches!(form, Form::Counts { .. }) && !counts || matches!(form, Form::Lean { bits: 0, .. }) {
                         continue;
                     }
                     done = translate(&self.container, form);
@@ -426,6 +432,11 @@ enum Form {
     /// The quad mask variant of a pixel program
     /// (`prism_shader::emit::translate_quad_masked`).
     QuadMasked,
+    /// A mesh program that declares its own counts
+    /// (`prism_shader::emit::translate_counts`), `direct` as below.
+    Counts { direct: bool },
+    /// The lean form (`prism_shader::emit::translate_lean`).
+    Lean { split: bool, direct: bool, bits: u32 },
     /// A long mesh program as an amplification shader (`crate::splitmesh`),
     /// a program in the direct form (`crate::direct`), or both.
     Own { split: bool, direct: bool },
@@ -443,6 +454,8 @@ fn translate(container: &[u8], form: Form) -> Result<Translated, String> {
     };
     let host = match form {
         Form::QuadMasked => crate::shader_cache::host_shader_quad_masked(container)?,
+        Form::Lean { split, direct, bits } => crate::shader_cache::host_shader_lean(container, split, direct, bits)?,
+        Form::Counts { direct } => crate::shader_cache::host_shader_counts(container, direct)?,
         Form::Own { split, direct: true } => crate::shader_cache::host_shader_direct(container, split)?,
         Form::Own { split: true, .. } => crate::shader_cache::host_shader_split(container)?,
         _ => crate::shader_cache::host_shader(container)?,

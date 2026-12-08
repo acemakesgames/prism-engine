@@ -393,6 +393,41 @@ pub fn translate_direct(container: &[u8], split: bool) -> Result<HostShader, Sha
     lower::with_direct(|| if split { translate_split(container) } else { translate(container) })
 }
 
+/// The lean form: the console's minimum and maximum as the host's own, for a card that orders
+/// -0 below +0 itself (NVIDIA's do: all pairs of 16 special values compared on an RTX 5060).
+pub const LEAN_MIN_MAX: u32 = 1;
+/// The lean form: the console's `0 x anything = 0` products as plain ones where neither factor
+/// can be an infinity or a NaN while the other is 0 (`bitcode::opt::PRODUCTS`).
+pub const LEAN_PRODUCTS: u32 = 2;
+/// The lean form: the dwords of one scalar load read four at a time, and one bound for a byte
+/// offset, not a test for wrapping and a bound.
+pub const LEAN_READS: u32 = 4;
+/// With [`LEAN_PRODUCTS`]: what textures hold is taken for finite in every program, not in
+/// mesh programs alone. A measurement: an infinity in a texture then shows.
+pub const LEAN_SAMPLED: u32 = 8;
+
+/// [`translate`] of a container (with `split` as [`translate_split`] and `direct` as
+/// [`translate_direct`]) in the lean form `bits`.
+pub fn translate_lean(container: &[u8], split: bool, direct: bool, bits: u32) -> Result<HostShader, ShaderError> {
+    lower::with_lean(bits, || match (split, direct) {
+        (_, true) => translate_direct(container, split),
+        (true, false) => translate_split(container),
+        (false, false) => translate(container),
+    })
+}
+
+/// [`translate`] of a mesh program's container (with `direct` as [`translate_direct`])
+/// that tells the card the vertices and triangles its group really has, not the most it
+/// may have: the card keeps room for, sets up and throws away every one it is told of.
+/// Refused for a program whose counts cannot be had ahead of its outputs.
+pub fn translate_counts(container: &[u8], direct: bool) -> Result<HostShader, ShaderError> {
+    let own = || if direct { translate_direct(container, false) } else { translate(container) };
+    match lower::with_mesh_counts(own) {
+        (Ok(_), false) => Err(ShaderError::Unsupported { offset: 0, what: "counts that are not known ahead of the outputs" }),
+        (made, _) => made,
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

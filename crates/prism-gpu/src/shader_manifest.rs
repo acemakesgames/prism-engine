@@ -271,6 +271,80 @@ fn own_forms_are_valid() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// Which programs can run in the direct form (a mesh program with its own
+/// counts, `prism_shader::emit::translate_counts`): translated, and taken by
+/// the host's shader validator. Their hashes go to `direct-<stage>.txt` and
+/// those of mesh programs with their counts in the normal form to
+/// `counts.txt`, in the folder `PRISM_CHECK_OUT`.
+#[test]
+#[ignore = "needs PRISM_CHECK_CORPUS: a cache folder's pipelines\\created-shaders.bin"]
+fn programs_the_fast_forms_take() {
+    use prism_shader::{emit, native::StageIo};
+    let Some(from) = std::env::var_os("PRISM_CHECK_CORPUS") else { return };
+    let out = PathBuf::from(std::env::var_os("PRISM_CHECK_OUT").expect("PRISM_CHECK_OUT"));
+    let corpus = corpus(Path::new(&from));
+    emit::set_host_amd(false);
+    emit::set_host_max_wave(32);
+    let (heap, title) = crate::descriptor::host::portable_view_limits();
+    emit::set_view_heap_limit(heap);
+    emit::set_view_title_limit(title);
+    let path = emit::validator::Validator::default_path().expect("dxil.dll");
+    let work: Vec<(&String, &Vec<u8>)> = corpus.iter().collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let good = std::sync::Mutex::new(BTreeMap::<String, Vec<String>>::new());
+    let bad = std::sync::Mutex::new(BTreeMap::<String, usize>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            scope.spawn(|| {
+                let mut v = emit::validator::Validator::load(Some(&path)).expect("the validator");
+                while let Some(&(program, container)) = work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let stage = prism_shader::Container::parse(container)
+                        .ok()
+                        .and_then(|c| prism_shader::native_programs(c.part(prism_shader::FourCC::DXIL)?.data).ok())
+                        .and_then(|p| {
+                            p.iter().find_map(|p| match p.io {
+                                StageIo::Ms(_) => Some("mesh"),
+                                StageIo::Ps { .. } => Some("pixel"),
+                                StageIo::Vs { .. } => Some("vertex"),
+                                StageIo::Cs(_) => Some("compute"),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or("other");
+                    let forms: &[&str] = if stage == "mesh" { &["direct-mesh", "counts"] } else { &["direct"] };
+                    for &form in forms {
+                        let made = match form {
+                            "direct" => emit::translate_direct(container, false),
+                            _ => emit::translate_counts(container, form == "direct-mesh"),
+                        };
+                        let list = if form == "direct" { format!("direct-{stage}") } else { form.to_owned() };
+                        let checked = made.map_err(|e| e.to_string()).and_then(|mut shader| v.validate(&mut shader.dxil));
+                        match checked {
+                            Ok(()) => good.lock().unwrap().entry(list).or_default().push(program.clone()),
+                            Err(why) => {
+                                let why = format!("{list}: {}", why.lines().next().unwrap_or_default());
+                                *bad.lock().unwrap().entry(why).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut bad: Vec<_> = bad.into_inner().unwrap().into_iter().collect();
+    bad.sort_by_key(|b| std::cmp::Reverse(b.1));
+    for (why, n) in bad.iter().take(25) {
+        eprintln!("{n} not: {why}");
+    }
+    for (list, mut programs) in good.into_inner().unwrap() {
+        programs.sort();
+        eprintln!("{list}: {} valid", programs.len());
+        std::fs::write(out.join(format!("{list}.txt")), programs.join("
+") + "
+").unwrap();
+    }
+}
+
 /// One profile's run, in a process of its own (started by
 /// [`translation_manifest`] with `PRISM_CHECK_PROFILE`, `PRISM_CHECK_CORPUS_FILE`
 /// and `PRISM_CHECK_OUT`); without them it does nothing.

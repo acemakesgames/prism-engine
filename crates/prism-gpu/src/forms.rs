@@ -54,6 +54,13 @@ struct Variant {
     split: Which,
     /// The programs in the direct form.
     direct: Which,
+    /// The mesh programs, of those not split, that declare their own counts
+    /// (`prism_shader::emit::translate_counts`).
+    counts: Which,
+    /// The programs in the lean form, and which of its parts they take
+    /// (`prism_shader::emit::translate_lean`).
+    lean: Which,
+    lean_bits: u32,
     /// The Reflex mode its frames run with, if it names one.
     reflex: Option<crate::reflex::Mode>,
     /// Mesh pipelines have no pixel stage (a measurement of what the
@@ -64,11 +71,11 @@ struct Variant {
     background: Option<usize>,
 }
 
-/// The run's variants: those of `PRISM_FORMS`, each `split=` and `direct=`
-/// with what [`Which::read`] takes, `reflex=` with `off`, `on` or `boost`,
+/// The run's variants: those of `PRISM_FORMS`, each `split=`, `direct=` and
+/// `counts=` with what [`Which::read`] takes, `reflex=` with `off`, `on` or `boost`,
 /// `background=` with a number of processors, and `pixels=off`, between
-/// commas, the variants between `|`; without it one, of `PRISM_SPLIT_MESH`
-/// and `PRISM_DIRECT`.
+/// commas, the variants between `|`; without it one, of `PRISM_SPLIT_MESH`,
+/// `PRISM_DIRECT` and `PRISM_COUNTS`.
 fn variants() -> &'static [Variant] {
     static VARIANTS: OnceLock<Vec<Variant>> = OnceLock::new();
     VARIANTS.get_or_init(|| {
@@ -83,6 +90,9 @@ fn variants() -> &'static [Variant] {
                 name: "order=need,prio=2".to_owned(),
                 split: listed("PRISM_SPLIT_MESH", include_str!("forms/split.txt")),
                 direct: listed("PRISM_DIRECT", include_str!("forms/direct.txt")),
+                counts: Which::read(&var("PRISM_COUNTS")),
+                lean: Which::read(&var("PRISM_LEAN")),
+                lean_bits: 5,
                 reflex: None,
                 no_pixels: false,
                 background: Some(var("PRISM_BACKGROUND_CPUS").trim().parse().unwrap_or(1)),
@@ -97,6 +107,9 @@ fn variants() -> &'static [Variant] {
                     name: text.trim().to_owned(),
                     split: Which::read(of("split")),
                     direct: Which::read(of("direct")),
+                    counts: Which::read(of("counts")),
+                    lean: Which::read(of("lean")),
+                    lean_bits: of("bits").parse().unwrap_or(5),
                     reflex: match of("reflex") {
                         "off" => Some(crate::reflex::Mode::Off),
                         "on" => Some(crate::reflex::Mode::On),
@@ -118,6 +131,9 @@ fn variants() -> &'static [Variant] {
 pub(crate) struct Form {
     pub(crate) split: bool,
     pub(crate) direct: bool,
+    pub(crate) counts: bool,
+    /// The parts of the lean form it takes (0: none).
+    pub(crate) lean: u32,
 }
 
 pub(crate) fn count() -> usize {
@@ -139,10 +155,9 @@ pub(crate) fn directs() -> bool {
 pub(crate) fn of(variant: usize, hash: &str, stage: &str) -> Form {
     let v = &variants()[variant];
     let own = !crate::shader_replace::takes(hash, stage);
-    Form {
-        split: own && stage == "mesh" && v.split.has(hash) && crate::splitmesh::ready(),
-        direct: own && v.direct.has(hash),
-    }
+    let split = own && stage == "mesh" && v.split.has(hash) && crate::splitmesh::ready();
+    let lean = if own && v.lean.has(hash) { v.lean_bits } else { 0 };
+    Form { split, direct: own && v.direct.has(hash), counts: own && stage == "mesh" && !split && v.counts.has(hash), lean }
 }
 
 /// Whether mesh pipelines have no pixel stage in `variant`.
@@ -187,6 +202,20 @@ pub(crate) fn now() -> usize {
     NOW.load(Ordering::Relaxed)
 }
 
+/// Whether the tuner says which variant runs ([`hold`]).
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Frames from now on run in `variant` (one of the run's), until told again.
+pub(crate) fn hold(variant: usize) {
+    if variant >= count() {
+        return;
+    }
+    HELD.store(true, Ordering::Relaxed);
+    if NOW.swap(variant, Ordering::Relaxed) != variant {
+        crate::recording::set(&variants()[variant].name);
+    }
+}
+
 /// With the frame line, every five seconds: says which variant the frames
 /// since the last one ran in, and goes on to the next.
 pub(crate) fn next() {
@@ -198,7 +227,7 @@ pub(crate) fn next() {
             crate::background::limit(cpus);
         }
     }
-    if n > 1 {
+    if n > 1 && !HELD.load(Ordering::Relaxed) {
         let was = now();
         let next = (was + 1) % n;
         NOW.store(next, Ordering::Relaxed);

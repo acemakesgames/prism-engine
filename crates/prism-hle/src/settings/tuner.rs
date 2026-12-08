@@ -17,6 +17,7 @@ use prism_gpu::tuning::{self, Barriers};
 use super::{Pick, QUEUED, state};
 
 /// What a group changes.
+#[derive(Clone, Copy)]
 struct Group {
     name: &'static str,
     /// Options and their choices' texts.
@@ -24,10 +25,14 @@ struct Group {
     barriers: Barriers,
     /// The DLSS preset (0: the run's own).
     preset: u32,
+    /// The picture presented at its own size on a smaller screen.
+    whole: bool,
+    /// The variant of the forms (`PRISM_FORMS`).
+    form: usize,
 }
 
 const fn options(name: &'static str, set: &'static [(&'static str, &'static str)]) -> Group {
-    Group { name, set, barriers: Barriers::Own, preset: 0 }
+    Group { name, set, barriers: Barriers::Own, preset: 0, whole: false, form: 0 }
 }
 
 const RAYS: &[(&str, &str)] = &[
@@ -89,8 +94,8 @@ const SURFACES: &[(&str, &str)] = &[
 /// The groups tried, those that need the title's frame reset last.
 const GROUPS: &[Group] = &[
     options("reflex off", &[("reflex", "off")]),
-    Group { name: "barriers merged", set: &[], barriers: Barriers::Merged, preset: 0 },
-    Group { name: "barriers without read to read", set: &[], barriers: Barriers::Reads, preset: 0 },
+    Group { barriers: Barriers::Merged, ..options("barriers merged", &[]) },
+    Group { barriers: Barriers::Reads, ..options("barriers without read to read", &[]) },
     options("ray tracing low", RAYS),
     options("small shadows low", SMALL_SHADOWS),
     options("fewer far objects", OBJECTS),
@@ -101,8 +106,8 @@ const GROUPS: &[Group] = &[
     options("water low", WATER),
     options("plants low", PLANTS),
     options("variable-rate shading", &[("vrs_enabled", "on")]),
-    Group { name: "DLSS preset K", set: &[], barriers: Barriers::Own, preset: 11 },
-    Group { name: "DLSS preset E", set: &[], barriers: Barriers::Own, preset: 5 },
+    Group { preset: 11, ..options("DLSS preset K", &[]) },
+    Group { preset: 5, ..options("DLSS preset E", &[]) },
     options("sun shadows low", SUN),
     options("lamp shadows low", LAMPS),
     options("bounced light low", BOUNCED),
@@ -134,7 +139,7 @@ pub fn key() {
     }
     STOP.store(false, Ordering::Release);
     let begun = std::thread::Builder::new().name("prism-tuner".into()).spawn(|| {
-        run();
+        run(&Plan::own());
         RUNNING.store(false, Ordering::Release);
     });
     if begun.is_err() {
@@ -216,6 +221,8 @@ impl Run {
         ]);
         tuning::set_barriers(group.barriers);
         tuning::set_dlss_preset(group.preset);
+        tuning::set_present_whole(group.whole);
+        tuning::set_form(group.form);
         let reset = self.give(group.set);
         let given = Instant::now();
         while QUEUED.load(Ordering::Acquire) && given.elapsed() < Duration::from_secs(3) {
@@ -229,7 +236,8 @@ impl Run {
         Ok((frames / took, (to.1 - from.1) as f64 / frames))
     }
 
-    fn all(&mut self) -> Result<(), Stopped> {
+    /// Every group of `plan` measured, then the card's times it asks for.
+    fn all(&mut self, plan: &Plan) -> Result<(), Stopped> {
         const OWN: Group = options("your settings", &[]);
         tuning::count(true);
         let first = tuning::so_far().0;
@@ -244,11 +252,7 @@ impl Run {
         self.note(&format!("a frame's barriers: {}", counts.join(", ")));
         self.note(&format!("{:<34}{:>7.2} fps {:>6.0} draws", OWN.name, base.0, base.1));
 
-        let together: &'static [(&str, &str)] = Vec::leak(ALL.concat());
-        let objects_too: &'static [(&str, &str)] = Vec::leak([together, OBJECTS].concat());
-        let last = [options("everything low", together), options("everything low, fewer objects", objects_too)];
-        let groups: Vec<&Group> = GROUPS.iter().chain(&last).collect();
-        for pair in groups.chunks(2) {
+        for pair in plan.groups.chunks(2) {
             let mut got = Vec::new();
             for group in pair {
                 got.push((group, self.measure(group)?));
@@ -269,21 +273,24 @@ impl Run {
             self.note(&format!("{:<34}{:>7.2} fps {:>6.0} draws", OWN.name, after.0, after.1));
             base = after;
         }
-        self.card("your settings", &[])?;
-        self.card("everything low", together)
+        plan.cards.iter().try_for_each(|group| self.card(group))
     }
 
-    /// The card's times by what ran, with `set` given.
-    fn card(&mut self, name: &str, set: &[(&str, &str)]) -> Result<(), Stopped> {
+    /// The card's times by what ran, with `group` given.
+    fn card(&mut self, group: &Group) -> Result<(), Stopped> {
         self.step += 1;
         tuning::say(&[
             format!("Prism tuner   {} of {}", self.step, self.of),
             "Timing the graphics card (slower for a moment)".to_owned(),
             "Stand still, don't move the camera. F8 stops.".to_owned(),
         ]);
-        self.give(set);
+        tuning::set_barriers(group.barriers);
+        tuning::set_dlss_preset(group.preset);
+        tuning::set_present_whole(group.whole);
+        tuning::set_form(group.form);
+        self.give(group.set);
         wait(SETTLE_RESET)?;
-        let file = self.path.with_file_name(format!("tune-card-{}.txt", name.replace(' ', "-")));
+        let file = self.path.with_file_name(format!("tune-card-{}.txt", group.name.replace(' ', "-")));
         let _ = std::fs::remove_file(&file);
         tuning::card_times(Some(file));
         let waited = wait(CARD_TIMES);
@@ -292,17 +299,92 @@ impl Run {
     }
 }
 
-fn run() {
-    let Some(mut run) = begin() else {
+/// The groups a run of the tuner measures, and those it takes the card's
+/// times with.
+struct Plan {
+    groups: Vec<Group>,
+    cards: Vec<Group>,
+}
+
+impl Plan {
+    /// The key's: every group alone, then everything at once.
+    fn own() -> Plan {
+        let together: &'static [(&str, &str)] = Vec::leak(ALL.concat());
+        let objects_too: &'static [(&str, &str)] = Vec::leak([together, OBJECTS].concat());
+        let last = [options("everything low", together), options("everything low, fewer objects", objects_too)];
+        Plan {
+            groups: GROUPS.iter().chain(&last).copied().collect(),
+            cards: vec![options("your settings", &[]), last[0]],
+        }
+    }
+
+    /// The plan of a file (`PRISM_TUNE`): a group a line, its name, then
+    /// between `|` words of `option=choice`, `@barriers=merged|reads`,
+    /// `@preset=<n>`, `@present=picture` and `@form=<n>` with `;` between them. A name that starts with `card `
+    /// takes the card's times.
+    fn read(text: &'static str) -> Plan {
+        let mut plan = Plan { groups: Vec::new(), cards: Vec::new() };
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (name, words) = line.split_once('|').unwrap_or((line, ""));
+            let mut set = Vec::new();
+            let mut group = options(name.trim(), &[]);
+            for (key, value) in words.split(';').filter_map(|w| w.trim().split_once('=')) {
+                match (key, value) {
+                    ("@barriers", "merged") => group.barriers = Barriers::Merged,
+                    ("@barriers", "reads") => group.barriers = Barriers::Reads,
+                    ("@preset", n) => group.preset = n.parse().unwrap_or(0),
+                    ("@present", "picture") => group.whole = true,
+                    ("@form", n) => group.form = n.parse().unwrap_or(0),
+                    _ => set.push((key, value)),
+                }
+            }
+            group.set = Vec::leak(set);
+            match group.name.strip_prefix("card ") {
+                Some(name) => plan.cards.push(Group { name, ..group }),
+                None => plan.groups.push(group),
+            }
+        }
+        plan
+    }
+}
+
+/// With `PRISM_TUNE=<file>` the tuner runs by itself, for runs nobody plays:
+/// by the file's plan once the world is drawn, and the title ends after it.
+pub(super) fn auto() {
+    let Some(path) = std::env::var_os("PRISM_TUNE") else { return };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => &*text.leak(),
+        Err(e) => return println!("tuner          no plan at {}: {e}", Path::new(&path).display()),
+    };
+    let _ = std::thread::Builder::new().name("prism-tuner".into()).spawn(move || {
+        // The world: more than 1,000 draws a frame for 25 seconds.
+        let (mut last, mut seen) = (tuning::so_far(), 0);
+        while seen < 25 {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = tuning::so_far();
+            let drawn = (now.1 - last.1) > 1000 * (now.0 - last.0).max(1);
+            (last, seen) = (now, if drawn { seen + 1 } else { 0 });
+        }
+        if !RUNNING.swap(true, Ordering::AcqRel) {
+            run(&Plan::read(text));
+        }
+        crate::modules::lifecycle::end_title("the tuner is done", Box::new(|| {}));
+    });
+}
+
+fn run(plan: &Plan) {
+    let Some(mut run) = begin(plan) else {
         tuning::say(&["Prism tuner".to_owned(), "It can't run here: settings can't change in this run.".to_owned()]);
         std::thread::sleep(Duration::from_secs(5));
         tuning::say(&[]);
         return;
     };
-    let done = run.all();
+    let done = run.all(plan);
     tuning::count(false);
     tuning::set_barriers(Barriers::Own);
     tuning::set_dlss_preset(0);
+    tuning::set_present_whole(false);
+    tuning::set_form(0);
     run.give(&[]);
     let end = if done.is_ok() { "Done. Your settings are back." } else { "Stopped. Your settings are back." };
     run.note(end);
@@ -314,7 +396,7 @@ fn run() {
 /// The options as they stand, written down with the title's own values.
 /// `None` with the title's settings not applied yet or not to be changed
 /// while it runs.
-fn begin() -> Option<Run> {
+fn begin(plan: &Plan) -> Option<Run> {
     let guard = state();
     let s = guard.as_ref().filter(|s| s.live && s.applied)?;
     let own = s.opts.iter().map(|o| o.running).collect();
@@ -333,9 +415,9 @@ fn begin() -> Option<Run> {
     drop(guard);
     let folder = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("logs")));
     let folder = folder.filter(|f| f.is_dir()).unwrap_or_else(|| Path::new(".").to_owned());
-    let singles = GROUPS.len() + 2;
+    let singles = plan.groups.len();
     let mut run =
-        Run { own, path: folder.join("tune.txt"), text: String::new(), step: 0, of: singles + singles.div_ceil(2) + 3 };
+        Run { own, path: folder.join("tune.txt"), text: String::new(), step: 0, of: singles + singles.div_ceil(2) + 1 + plan.cards.len() };
     run.note(&format!("the settings: {}", values.join(", ")));
     Some(run)
 }

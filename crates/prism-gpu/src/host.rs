@@ -13583,6 +13583,8 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // No larger than the screen it goes to ([`screen_sized`]).
+        let (width, height) = screen_sized((width, height));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
@@ -13808,33 +13810,11 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
+            let oversized = monitor_pixels(hwnd).is_some_and(|[w, h]| width > w || height > h);
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            // A picture made smaller for the screen is shown without tearing, as it was when Windows did that.
+            let shrunk = SHRUNK.load(Ordering::Relaxed);
+            TEARING.store(!no_tearing && !oversized && !shrunk && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13955,6 +13935,64 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The size of the monitor `hwnd` is on in the monitor's own pixels, as a
+/// swap chain's are, whatever the process declared of itself (one that
+/// declared nothing is told a monitor scaled by its DPI).
+fn monitor_pixels(hwnd: HWND) -> Option<[u32; 2]> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries of a window; the thread's awareness is put back.
+    let known = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        known
+    };
+    let [w, h] = [mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top].map(|n| n.max(0) as u32);
+    (known && w > 0 && h > 0).then_some([w, h])
+}
+
+/// Whether the picture was made smaller for the screen ([`screen_sized`]).
+static SHRUNK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The size to present a picture of `picture` at: the monitor's where the
+/// picture is larger and of the same shape. The title's interface plane is
+/// 3840x2160 whatever its output size, and a back buffer of that size on a
+/// smaller screen is drawn, kept and then scaled down by Windows for
+/// nothing: it also takes the window out of direct flips (`avoid_direct_flip`),
+/// so that Windows composes every refresh on the card.
+/// `PRISM_PRESENT_SIZE=picture` presents at the picture's own size.
+fn screen_sized(picture: (u32, u32)) -> (u32, u32) {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if crate::tuning::present_whole() || *OWN.get_or_init(|| std::env::var("PRISM_PRESENT_SIZE").is_ok_and(|v| v.trim() == "picture")) {
+        return picture;
+    }
+    let shown = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    let hwnd = if shown.0.is_null() { title_window() } else { Some(shown) };
+    match hwnd.and_then(monitor_pixels) {
+        Some(screen) if fits_smaller(picture, screen) => {
+            SHRUNK.store(true, Ordering::Relaxed);
+            (screen[0], screen[1])
+        }
+        _ => picture,
+    }
+}
+
+/// Whether `screen` is smaller than `picture` and of its shape (within 1%).
+fn fits_smaller(picture: (u32, u32), screen: [u32; 2]) -> bool {
+    let (w, h) = (f64::from(picture.0), f64::from(picture.1));
+    let (sw, sh) = (f64::from(screen[0]), f64::from(screen[1]));
+    sw < w && sh < h && ((sw / sh) / (w / h) - 1.0).abs() < 0.01
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {

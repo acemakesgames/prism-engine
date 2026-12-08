@@ -413,6 +413,26 @@ pub(crate) fn host_shader_direct(container: &[u8], split: bool) -> Result<HostSh
     translation(container, id, own_build(), translate)
 }
 
+/// The translation of a mesh program with its own counts
+/// (`prism_shader::emit::translate_counts`), from the cache when there is
+/// one: an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_counts(container: &[u8], direct: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| prism_shader::emit::translate_counts(c, direct).map_err(|e| e.to_string());
+    let id = if direct { "shader-counts-direct.dxil" } else { "shader-counts.dxil" };
+    translation(container, id, own_build(), translate)
+}
+
+/// The translation of a program in the lean form `bits`
+/// (`prism_shader::emit::translate_lean`), from the cache when there is one: an
+/// entry of its own for each of the forms, beside the program's translation.
+pub(crate) fn host_shader_lean(container: &[u8], split: bool, direct: bool, bits: u32) -> Result<HostShader, String> {
+    static IDS: [OnceLock<String>; 64] = [const { OnceLock::new() }; 64];
+    let n = (bits & 15) << 2 | u32::from(split) << 1 | u32::from(direct);
+    let id = IDS[n as usize].get_or_init(|| format!("shader-lean-{n}.dxil"));
+    let translate = |c: &[u8]| prism_shader::emit::translate_lean(c, split, direct, bits & 15).map_err(|e| e.to_string());
+    translation(container, id, own_build(), translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`prism_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
