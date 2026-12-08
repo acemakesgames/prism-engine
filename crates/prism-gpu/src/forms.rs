@@ -19,6 +19,7 @@ enum Which {
     None,
     All,
     Listed(HashSet<String>),
+    AllBut(HashSet<String>),
 }
 
 impl Which {
@@ -43,6 +44,7 @@ impl Which {
             Which::None => false,
             Which::All => true,
             Which::Listed(set) => set.contains(hash),
+            Which::AllBut(set) => !set.contains(hash),
         }
     }
 }
@@ -91,8 +93,14 @@ fn variants() -> &'static [Variant] {
                 split: listed("PRISM_SPLIT_MESH", include_str!("forms/split.txt")),
                 direct: listed("PRISM_DIRECT", include_str!("forms/direct.txt")),
                 counts: Which::read(&var("PRISM_COUNTS")),
-                lean: Which::read(&var("PRISM_LEAN")),
-                lean_bits: 5,
+                // Every program but those the validator refuses in it.
+                lean: match std::env::var("PRISM_LEAN") {
+                    Ok(text) => Which::read(&text),
+                    Err(_) => Which::AllBut(
+                        include_str!("forms/lean-refused.txt").split_whitespace().map(str::to_owned).collect(),
+                    ),
+                },
+                lean_bits: 7,
                 reflex: None,
                 no_pixels: false,
                 background: Some(var("PRISM_BACKGROUND_CPUS").trim().parse().unwrap_or(1)),
