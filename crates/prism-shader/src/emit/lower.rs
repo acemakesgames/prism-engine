@@ -5422,8 +5422,8 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, z, zero, m)
     }
 
-    /// The lean form: `r` (a reciprocal, a logarithm) with 2^96 of its sign for an infinity, so
-    /// that a plain product of it with 0 is the 0 the console's rule gives
+    /// The lean form: `r` (a reciprocal, a logarithm) with 2^62 of its sign for an infinity, so
+    /// that a plain product of it (or of its square) with 0 is the 0 the console's rule gives
     /// (`bitcode::opt::PRODUCTS`). A NaN stays one.
     fn finite(&mut self, r: V) -> V {
         if self.s.lean & super::LEAN_PRODUCTS == 0 {
@@ -5433,7 +5433,7 @@ impl<'a> Lower<'a> {
         let size = self.unary(6, r);
         let infinity = self.s.m.f32(f32::INFINITY.to_bits());
         let is = self.s.m.cmp(c, pred::OEQ, size, infinity);
-        let (bits, keep) = (self.as_int(r), self.s.m.i32(0xefff_ffff));
+        let (bits, keep) = (self.as_int(r), self.s.m.i32(0xdeff_ffff));
         let large = self.s.m.bin(c, Bin::And, bits, keep);
         let large = self.as_float(large);
         self.s.m.select(c, is, large, r)

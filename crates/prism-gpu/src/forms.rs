@@ -164,7 +164,12 @@ pub(crate) fn of(variant: usize, hash: &str, stage: &str) -> Form {
     let v = &variants()[variant];
     let own = !crate::shader_replace::takes(hash, stage);
     let split = own && stage == "mesh" && v.split.has(hash) && crate::splitmesh::ready();
-    let lean = if own && v.lean.has(hash) { v.lean_bits } else { 0 };
+    // Plain products in mesh programs alone: a filter that goes from frame to frame in a compute
+    // program may read what memory held before its first frame, where the console's rule throws
+    // a NaN away. (Looked for as the cause of white specks and blocks in lamps' shadows, seen in
+    // 2 starts of 8; with this still in 1 of 14, so that cause is open.)
+    let products = if stage == "mesh" { 0 } else { prism_shader::emit::LEAN_PRODUCTS };
+    let lean = if own && v.lean.has(hash) { v.lean_bits & !products } else { 0 };
     Form { split, direct: own && v.direct.has(hash), counts: own && stage == "mesh" && !split && v.counts.has(hash), lean }
 }
 
