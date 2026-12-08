@@ -311,6 +311,25 @@ fn programs_the_fast_forms_take() {
                             })
                         })
                         .unwrap_or("other");
+                    // With `PRISM_CHECK_SPLIT=<file>`: which of the mesh programs it lists the
+                    // validator takes split, in the lean form they run in, to `split-valid.txt`.
+                    if let Ok(list) = std::env::var("PRISM_CHECK_SPLIT") {
+                        let listed = std::fs::read_to_string(&list).expect("PRISM_CHECK_SPLIT");
+                        if stage != "mesh" || !listed.split_whitespace().any(|h| h == program) {
+                            continue;
+                        }
+                        let direct = include_str!("forms/direct.txt").split_whitespace().any(|h| h == program);
+                        let checked = emit::translate_lean(container, true, direct, 7)
+                            .map_err(|e| e.to_string())
+                            .and_then(|mut shader| v.validate(&mut shader.dxil));
+                        match checked {
+                            Ok(()) => good.lock().unwrap().entry("split-valid".to_owned()).or_default().push(program.clone()),
+                            Err(why) => {
+                                *bad.lock().unwrap().entry(format!("split: {program} {}", why.lines().next().unwrap_or_default())).or_default() += 1;
+                            }
+                        }
+                        continue;
+                    }
                     // With `PRISM_CHECK_LEAN=<bits>`: those the validator refuses in the lean
                     // form they run in, to `lean-refused.txt`.
                     if let Some(bits) = std::env::var("PRISM_CHECK_LEAN").ok().and_then(|b| b.parse().ok()) {
