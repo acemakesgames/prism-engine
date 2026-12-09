@@ -295,7 +295,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "prism"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -324,11 +324,11 @@ dependencies = [
 
 [[package]]
 name = "prism-formats"
-version = "1.2.0"
+version = "1.2.1"
 
 [[package]]
 name = "prism-game"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "memchr",
  "prism-core",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "prism-gpu"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "prism-hle"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "opus-pure",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "prism-loader"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "prism-pe"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "object",
  "thiserror",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "prism-pipeline"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "prism-shader"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "prism-tracy",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "prism-tracy"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

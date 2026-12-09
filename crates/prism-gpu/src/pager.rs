@@ -134,6 +134,18 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
 /// The title's pool budget before [`lower_budget`] lowered it; 0 when it did not.
 static OWN_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// The title's category budgets before [`lower_budget`] lowered them ([`Locked::raise`] scales them back up).
+static OWN_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+/// Categories of this size or less keep the title's budget ([`lower_budget`]).
+const SMALL_CATEGORY: u64 = 32 << 20;
+/// How far a lowered pool budget is raised at a time while the card has room ([`raised_budget`]).
+const RAISE_STEP: u64 = 256 << 20;
+/// Whether the pool budget can be raised no further this run (it stands at its cap).
+static RAISE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the pool budget was last raised, in milliseconds from [`LOOKED_FROM`] (0: never), and how long until
+/// the next raise may come ([`Locked::raise`]).
+static RAISED_AT: AtomicU64 = AtomicU64::new(0);
+const RAISE_EVERY: u64 = 250;
 /// Whether the title is on a pause menu, the map or a front-end screen (`prism_hle` mousehook), registered with
 /// [`set_paused_probe`].
 static PAUSED: OnceLock<fn() -> bool> = OnceLock::new();
@@ -221,6 +233,40 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+/// The card's memory as [`raised_budget`] goes by it: the use now, the layer's target and the reserve the
+/// streamed textures' heaps are held at (`crate::cardmem`), and the process's card budget, in bytes.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    used: u64,
+    target: u64,
+    reserve: u64,
+    budget: u64,
+}
+
+/// The pool budget a lowered one is raised to when a hand-out would bring the use to `needed`, or `None`.
+///
+/// A budget set at launch (`--stream-budget`, which the launcher's Auto names on cards of 8 and 9 GB) or by
+/// [`auto_stream_budget`] (a third of a card under 10 GiB) is a guess made before the title runs. Where it is too
+/// low for what the title streams, the pool sits full, the loads of the people and cars near the player are refused,
+/// and the title draws their lowest-detail models and textures: grey faceless people and plain clothes (larp issues
+/// 2094 and 3159, a player's report on Prism Engine 1.2). Where the card has room, the budget is raised instead, in
+/// steps of [`RAISE_STEP`] (more where the hand-out needs it), and only while the card holds the step beside the
+/// reserve under the target; never past the title's own budget nor past half the card's budget, and never lowered
+/// again (a budget stepped down while the world runs has the title retry refused loads tens of thousands of times
+/// a frame, `crate::cardmem`).
+fn raised_budget(budget: u64, needed: u64, own: u64, room: Option<Room>) -> Option<u64> {
+    if own == 0 || needed <= budget {
+        return None;
+    }
+    let room = room?;
+    let cap = own.min(room.budget / 2) & !0xFFFF;
+    let to = budget.saturating_add(RAISE_STEP).max(needed).next_multiple_of(PAGE as u64).min(cap);
+    if to < needed || to <= budget {
+        return None;
+    }
+    (room.used.saturating_add(to - budget).saturating_add(room.reserve) <= room.target).then_some(to)
+}
+
 /// The budget the launch asked for (`prism run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
@@ -265,10 +311,9 @@ fn lower_budget() {
         );
         return;
     }
-    // Categories of 32 MiB or less keep the title's budget: lowering them in the pool's ratio (16, 8, 16 and 1 MB
-    // to about half) gained some 20 MB and starved what the map and the interface stream (a map that never
-    // finished loading, larp-amd issue 376; oloStar1337's analysis there).
-    const SMALL_CATEGORY: u64 = 32 << 20;
+    // Categories of 32 MiB or less (`SMALL_CATEGORY`) keep the title's budget: lowering them in the pool's ratio
+    // (16, 8, 16 and 1 MB to about half) gained some 20 MB and starved what the map and the interface stream (a map
+    // that never finished loading, larp-amd issue 376; oloStar1337's analysis there).
     let mut protected = 0;
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
@@ -278,6 +323,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
+            OWN_CATEGORIES[i].store(c[0], Relaxed);
             c[1] = if c[0] <= SMALL_CATEGORY {
                 protected += usize::from(c[0] != 0);
                 c[0]
@@ -368,6 +414,54 @@ impl Locked {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
     }
+    /// Raises a lowered pool budget so the use may reach `needed`, where the card has room
+    /// ([`raised_budget`]), and the categories [`lower_budget`] lowered in the same ratio. At most once in
+    /// [`RAISE_EVERY`]: the card's figures are held for a frame, so a second step in it would count on room
+    /// the first has taken. Whether it raised.
+    fn raise(&self, needed: u64, budget: u64) -> bool {
+        if RAISE_DONE.load(Relaxed) {
+            return false;
+        }
+        let own = OWN_BUDGET.load(Relaxed);
+        if own == 0 || budget >= own {
+            RAISE_DONE.store(true, Relaxed);
+            return false;
+        }
+        let ms = LOOKED_FROM.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let last = RAISED_AT.load(Relaxed);
+        if last != 0 && ms < last + RAISE_EVERY {
+            return false;
+        }
+        let room = crate::cardmem::figures().map(|f| Room { used: f.used, target: f.target(), reserve: f.reserve(), budget: f.budget });
+        let Some(to) = raised_budget(budget, needed, own, room) else {
+            if room.is_some_and(|r| budget >= own.min(r.budget / 2) & !0xFFFF) {
+                RAISE_DONE.store(true, Relaxed);
+            }
+            return false;
+        };
+        RAISED_AT.store(ms, Relaxed);
+        for (i, own_c) in OWN_CATEGORIES.iter().enumerate() {
+            let own_c = own_c.load(Relaxed);
+            if own_c > SMALL_CATEGORY {
+                let c = ((u128::from(own_c) * u128::from(to) / u128::from(own)) as u64) & !0xFFFF;
+                // SAFETY: the title's ten budgets, eight bytes each, in its mapped image: one aligned store each, as
+                // [`lower_budget`] makes them.
+                unsafe { ((self.0.categories + i * 8) as *mut u64).write_volatile(c) };
+            }
+        }
+        // SAFETY: the title's pool budget, eight bytes in its image; under the title's lock, which this holds.
+        unsafe { (self.0.budget as *mut u64).write_volatile(to) };
+        let r = room.unwrap_or(Room { used: 0, target: 0, reserve: 0, budget: 0 });
+        tracing::info!(
+            from_mb = budget >> 20,
+            to_mb = to >> 20,
+            title_mb = own >> 20,
+            card_used_mb = r.used >> 20,
+            card_target_mb = r.target >> 20,
+            "streamed memory: the pool was full and the card has room; its budget raised"
+        );
+        true
+    }
     /// Whether `extra` more bytes pass the pool's budget. While the title is on a pause menu, the map or a
     /// front-end screen (a load that pauses it too: the two set the same flags) and the budget is one
     /// [`lower_budget`] lowered, up to [`PAUSE_LOAN`] past it (and never
@@ -384,6 +478,10 @@ impl Locked {
                 LENDING.store(false, Relaxed);
                 tracing::info!(loans = LOANS.load(Relaxed), in_use_mb = self.used() >> 20, budget_mb = budget >> 20, "streamed memory: the pause ended; no more lent past the budget");
             }
+            return false;
+        }
+        // A lowered budget the title outgrows is raised while the card has room ([`raised_budget`]).
+        if self.raise(used, budget) {
             return false;
         }
         let own = OWN_BUDGET.load(Relaxed);
@@ -1174,5 +1272,28 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn a_lowered_budget_grows_only_with_room_on_the_card() {
+        const MIB: u64 = 1 << 20;
+        // An 8 GB card: 7.2 GB budget, its target and reserve as `cardmem` makes them.
+        let card = |used: u64| Some(Room { used, target: 6750 * MIB, reserve: 460 * MIB, budget: 7200 * MIB });
+        let own = 3977 * MIB;
+        // A full pool and room on the card: one step up.
+        assert_eq!(raised_budget(2500 * MIB, 2501 * MIB, own, card(5000 * MIB)), Some(2756 * MIB));
+        // A hand-out larger than a step: as far as it needs, on a 64 KiB page.
+        assert_eq!(raised_budget(2500 * MIB, 2900 * MIB, own, card(5000 * MIB)), Some(2900 * MIB));
+        // Never past half the card's budget, nor the title's own.
+        assert_eq!(raised_budget(3500 * MIB, 3700 * MIB, own, card(4000 * MIB)), None);
+        assert_eq!(raised_budget(3500 * MIB, 3550 * MIB, own, card(4000 * MIB)), Some(3600 * MIB));
+        let small_title = 3000 * MIB;
+        assert_eq!(raised_budget(2900 * MIB, 2950 * MIB, small_title, card(4000 * MIB)), Some(3000 * MIB));
+        // No room for the step beside the reserve under the target: no raise.
+        assert_eq!(raised_budget(2500 * MIB, 2501 * MIB, own, card(6100 * MIB)), None);
+        // Not full, not lowered, or no figures: no raise.
+        assert_eq!(raised_budget(2500 * MIB, 2400 * MIB, own, card(5000 * MIB)), None);
+        assert_eq!(raised_budget(2500 * MIB, 2501 * MIB, 0, card(5000 * MIB)), None);
+        assert_eq!(raised_budget(2500 * MIB, 2501 * MIB, own, None), None);
     }
 }
