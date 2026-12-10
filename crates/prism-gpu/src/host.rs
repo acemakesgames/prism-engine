@@ -1790,6 +1790,18 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            // How full the card was (the system's count for this process):
+            // a removal under memory pressure reads apart from one without.
+            if let Some([own, shared]) = host.video_memory_groups() {
+                text.push_str(&format!(
+                    "; card memory: {} MB in use of a budget of {} MB, {} MB of the PC's memory shared with the card \
+                     in use",
+                    own[1] >> 20,
+                    own[0] >> 20,
+                    shared[1] >> 20
+                ));
+            }
+            breadcrumbs_next_time();
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
@@ -2914,10 +2926,94 @@ fn record_twin_copy(
 /// build notes every command for it ([`HostList::note_op`]); a build
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
+/// the card stood in. Also on, without the variable, for the sessions
+/// after one whose device was removed ([`breadcrumbs_after_removal`]).
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PRISM_D3D12_DRED").is_some())
+    DRED_AFTER_REMOVAL.load(Ordering::Relaxed) || *ON.get_or_init(|| std::env::var_os("PRISM_D3D12_DRED").is_some())
+}
+
+/// The sessions after a removal of the card's device that run with
+/// device-removed data on, so a removal that comes again names the
+/// commands the card stood in (a report without it names none: a
+/// player's hang after 33 minutes, twice, said only "no breadcrumbs").
+const SESSIONS_AFTER_REMOVAL: u32 = 3;
+
+/// Device-removed data is on for this session, as the count of
+/// [`breadcrumbs_after_removal`] said.
+static DRED_AFTER_REMOVAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The file that counts the sessions still to run with device-removed
+/// data on.
+static DRED_SESSIONS: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Keeps in `file` (beside the crash log) the count of sessions still to
+/// run with device-removed data on: a session whose device is removed sets
+/// it to [`SESSIONS_AFTER_REMOVAL`], and each start takes one. Called at
+/// the start, before the device is made (its settings are read then).
+pub fn breadcrumbs_after_removal(file: std::path::PathBuf) {
+    let left = sessions_left(std::fs::read_to_string(&file).ok().as_deref());
+    if left > 0 {
+        DRED_AFTER_REMOVAL.store(true, Ordering::Relaxed);
+        let _ = if left > 1 { std::fs::write(&file, (left - 1).to_string()) } else { std::fs::remove_file(&file) };
+        tracing::info!(
+            "device-removed data on: the card's device was removed in an earlier session, so this one notes the \
+             commands the card runs ({} more session(s) after this one)",
+            left - 1
+        );
+    }
+    let _ = DRED_SESSIONS.set(file);
+}
+
+/// The sessions a count file's text still asks for (none for no file or
+/// one that does not read).
+fn sessions_left(text: Option<&str>) -> u32 {
+    text.and_then(|t| t.trim().parse::<u32>().ok()).map_or(0, |n| n.min(SESSIONS_AFTER_REMOVAL))
+}
+
+/// After a removal: the next sessions run with device-removed data on.
+fn breadcrumbs_next_time() {
+    if let Some(file) = DRED_SESSIONS.get() {
+        let _ = std::fs::write(file, SESSIONS_AFTER_REMOVAL.to_string());
+    }
+}
+
+#[cfg(test)]
+mod breadcrumbs_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_left_reads_the_count() {
+        assert_eq!(sessions_left(None), 0);
+        assert_eq!(sessions_left(Some("")), 0);
+        assert_eq!(sessions_left(Some("x")), 0);
+        assert_eq!(sessions_left(Some("2\r\n")), 2);
+        assert_eq!(sessions_left(Some("0")), 0);
+        assert_eq!(sessions_left(Some("99")), SESSIONS_AFTER_REMOVAL);
+    }
+
+    #[test]
+    fn a_removal_turns_it_on_for_three_starts() {
+        let dir = std::env::temp_dir().join(format!("prism-breadcrumbs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("breadcrumbs.txt");
+        let _ = std::fs::remove_file(&file);
+        // No file: off, and nothing is written.
+        breadcrumbs_after_removal(file.clone());
+        assert!(!DRED_AFTER_REMOVAL.load(Ordering::Relaxed));
+        assert!(!file.exists());
+        // A removal writes the count; each start takes one, the last removes the file.
+        breadcrumbs_next_time();
+        for left in (0..SESSIONS_AFTER_REMOVAL).rev() {
+            breadcrumbs_after_removal(file.clone());
+            assert!(DRED_AFTER_REMOVAL.load(Ordering::Relaxed));
+            assert!(dred_on());
+            assert_eq!(sessions_left(std::fs::read_to_string(&file).ok().as_deref()), left);
+        }
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir(&dir);
+        DRED_AFTER_REMOVAL.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group

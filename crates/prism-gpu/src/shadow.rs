@@ -1676,6 +1676,14 @@ pub(crate) fn memory_line() {
         started.saturating_sub(finished),
         waiting,
     );
+    if let Some([own, shared]) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+        tracing::info!(
+            "  card memory: {} MB in use of a budget of {} MB; the PC's memory shared with the card {} MB in use",
+            own[1] >> 20,
+            own[0] >> 20,
+            shared[1] >> 20
+        );
+    }
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
          held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",

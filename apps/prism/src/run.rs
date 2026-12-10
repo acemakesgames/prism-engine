@@ -182,6 +182,8 @@ pub fn run(
     }
     prism_loader::report_crashes();
     prism_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Breadcrumbs (device-removed data) for the next sessions after one whose card device was removed.
+    prism_hle::modules::d3d12x::breadcrumbs_after_removal(temp.with_file_name("breadcrumbs.txt"));
     prism_hle::modules::kernel::report_host_aborts();
     prism_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
